@@ -6,7 +6,7 @@ on:
       kernel_run_id:
         description: 'Stage 2/3 macOS run ID providing mach.development.bcm2837 and root.img'
         required: true
-        default: '49272617904'
+        default: '49291934585'
       cmdline:
         description: 'Kernel boot-args'
         required: true

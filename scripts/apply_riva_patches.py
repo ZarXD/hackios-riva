@@ -566,6 +566,26 @@ def patch_openduet_24bit(upstream: Path) -> None:
     )
 
 
+def patch_ram_reclaim(upstream: Path) -> None:
+    # 1. Skip Android ramoops (0xB0000000, 8 MB pstore crash buffer) in OpenDuet
+    #    so 0x91400000..0xFC000000 merges into one contiguous ~1.66 GB RAM window.
+    #    All critical firmware regions (TZ/modem/ADSP/WCNSS/splash) remain reserved.
+    replace_once(
+        upstream / 'boot/opencore/Platform/OpenDuet/OpenDuet.c',
+        '\t\t\t\tint is_reserved = depth == 2 && starts(names[1], "reserved-memory");',
+        '\t\t\t\tint is_reserved = depth == 2 && starts(names[1], "reserved-memory") && !starts(names[2], "ramoops");',
+        'reclaim Android ramoops region (0xB0000000) to unify RAM above splash_region',
+    )
+    # 2. Move PAYLOAD_BASE from 0xF0000000 to 0xFC000000 (top 64 MB of 2 GB RAM)
+    #    to reclaim +192 MB above 0xF0000000.
+    replace_once(
+        upstream / 'arch/arm64/boot/src/conventions.h',
+        '#define PAYLOAD_BASE        0xF0000000ULL',
+        '#define PAYLOAD_BASE        0xFC000000ULL',
+        'move PAYLOAD_BASE to 0xFC000000 (top 64 MB of 2 GB RAM)',
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f'Usage: {sys.argv[0]} <path-to-hakios-upstream>', file=sys.stderr)
@@ -575,7 +595,8 @@ def main() -> int:
     patch_gic_v3_irq_c(upstream)
     patch_armv80_cortex_a53(upstream)
     patch_openduet_24bit(upstream)
-    print('All riva GICv2/Cortex-A53/ARMv8.0/24-bit patches applied cleanly.')
+    patch_ram_reclaim(upstream)
+    print('All riva GICv2/Cortex-A53/ARMv8.0/24-bit/RAM-reclaim patches applied cleanly.')
     return 0
 
 

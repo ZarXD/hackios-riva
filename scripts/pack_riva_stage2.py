@@ -50,7 +50,7 @@ def main() -> int:
         dtb=dtb,
         fb=fb,
         header_version=0,
-        payload_base=0xF0000000,
+        payload_base=0xFC000000,
         page=2048,
     )
     out_img = args.out / 'riva-xnu-stage2.img'
