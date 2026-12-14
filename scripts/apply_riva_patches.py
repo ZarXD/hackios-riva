@@ -497,6 +497,87 @@ def patch_armv80_cortex_a53(upstream: Path) -> None:
     )
 
 
+def patch_openduet_24bit(upstream: Path) -> None:
+    p = upstream / 'boot/opencore/Platform/OpenDuet/OpenDuet.c'
+    replace_once(
+        p,
+        '''\tfor (uint32_t y = n * 12; y < n * 12 + 10 && y < c->fb_height; y++) {
+\t\tvolatile uint32_t *row = (volatile uint32_t *)(uintptr_t)(c->fb_base + (uint64_t)y * c->fb_stride * 4);
+\t\tfor (uint32_t x = 0; x < c->fb_width; x++) {
+\t\t\trow[x] = rgb;
+\t\t}
+\t}''',
+        '''\tfor (uint32_t y = n * 12; y < n * 12 + 10 && y < c->fb_height; y++) {
+\t\tif (c->fb_width == 720 && c->fb_height == 1280) {
+\t\t\tvolatile uint8_t *row = (volatile uint8_t *)(uintptr_t)(c->fb_base + (uint64_t)y * c->fb_stride * 3);
+\t\t\tfor (uint32_t x = 0; x < c->fb_width; x++) {
+\t\t\t\trow[x * 3 + 0] = (uint8_t)(rgb & 0xff);
+\t\t\t\trow[x * 3 + 1] = (uint8_t)((rgb >> 8) & 0xff);
+\t\t\t\trow[x * 3 + 2] = (uint8_t)((rgb >> 16) & 0xff);
+\t\t\t}
+\t\t} else {
+\t\t\tvolatile uint32_t *row = (volatile uint32_t *)(uintptr_t)(c->fb_base + (uint64_t)y * c->fb_stride * 4);
+\t\t\tfor (uint32_t x = 0; x < c->fb_width; x++) {
+\t\t\t\trow[x] = rgb;
+\t\t\t}
+\t\t}
+\t}''',
+        '24-bit RGB888 stripe',
+    )
+    replace_once(
+        p,
+        '''\t\t\tfor (unsigned dy = 0; dy < scale; dy++) {
+\t\t\t\tuint64_t y = y0 + row * scale + dy;
+\t\t\t\tvolatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(c->fb_base + y * c->fb_stride * 4);
+\t\t\t\tfor (unsigned dx = 0; dx < scale && x0 + col * scale + dx < c->fb_width && y < c->fb_height; dx++) {
+\t\t\t\t\tline[x0 + col * scale + dx] = rgb;
+\t\t\t\t}
+\t\t\t}''',
+        '''\t\t\tfor (unsigned dy = 0; dy < scale; dy++) {
+\t\t\t\tuint64_t y = y0 + row * scale + dy;
+\t\t\t\tif (y >= c->fb_height) continue;
+\t\t\t\tif (c->fb_width == 720 && c->fb_height == 1280) {
+\t\t\t\t\tvolatile uint8_t *line = (volatile uint8_t *)(uintptr_t)(c->fb_base + y * c->fb_stride * 3);
+\t\t\t\t\tfor (unsigned dx = 0; dx < scale && x0 + col * scale + dx < c->fb_width; dx++) {
+\t\t\t\t\t\tuint64_t px = (x0 + col * scale + dx) * 3;
+\t\t\t\t\t\tline[px + 0] = (uint8_t)(rgb & 0xff);
+\t\t\t\t\t\tline[px + 1] = (uint8_t)((rgb >> 8) & 0xff);
+\t\t\t\t\t\tline[px + 2] = (uint8_t)((rgb >> 16) & 0xff);
+\t\t\t\t\t}
+\t\t\t\t} else {
+\t\t\t\t\tvolatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(c->fb_base + y * c->fb_stride * 4);
+\t\t\t\t\tfor (unsigned dx = 0; dx < scale && x0 + col * scale + dx < c->fb_width; dx++) {
+\t\t\t\t\t\tline[x0 + col * scale + dx] = rgb;
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\t}''',
+        '24-bit RGB888 draw_char',
+    )
+    replace_once(
+        p,
+        '''\tfor (uint64_t y = y0; y < y0 + height && y < c->fb_height; y++) {
+\t\tvolatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(c->fb_base + y * c->fb_stride * 4);
+\t\tfor (uint32_t x = 0; x < c->fb_width; x++) {
+\t\t\tline[x] = 0;
+\t\t}
+\t}''',
+        '''\tfor (uint64_t y = y0; y < y0 + height && y < c->fb_height; y++) {
+\t\tif (c->fb_width == 720 && c->fb_height == 1280) {
+\t\t\tvolatile uint8_t *line = (volatile uint8_t *)(uintptr_t)(c->fb_base + y * c->fb_stride * 3);
+\t\t\tfor (uint32_t x = 0; x < c->fb_width * 3; x++) {
+\t\t\t\tline[x] = 0;
+\t\t\t}
+\t\t} else {
+\t\t\tvolatile uint32_t *line = (volatile uint32_t *)(uintptr_t)(c->fb_base + y * c->fb_stride * 4);
+\t\t\tfor (uint32_t x = 0; x < c->fb_width; x++) {
+\t\t\t\tline[x] = 0;
+\t\t\t}
+\t\t}
+\t}''',
+        '24-bit RGB888 screen_clear_row',
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f'Usage: {sys.argv[0]} <path-to-hakios-upstream>', file=sys.stderr)
@@ -505,7 +586,8 @@ def main() -> int:
     patch_return_c(upstream)
     patch_gic_v3_irq_c(upstream)
     patch_armv80_cortex_a53(upstream)
-    print('All riva GICv2/Cortex-A53/ARMv8.0 patches applied cleanly.')
+    patch_openduet_24bit(upstream)
+    print('All riva GICv2/Cortex-A53/ARMv8.0/24-bit patches applied cleanly.')
     return 0
 
 
