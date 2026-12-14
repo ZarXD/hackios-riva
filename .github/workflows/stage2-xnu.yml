@@ -64,13 +64,24 @@ jobs:
           otool -tV -p _lck_grp_reference "$KERNEL_BIN" | head -n 20
           cp "$KERNEL_BIN" ../dist/mach.development.bcm2837
 
-      - name: Pack riva-xnu-stage2.img (OpenDuet + loader.efi + XNU)
+      - name: Build minimal Darwin APFS ramdisk (root.img with /sbin/launchd)
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm-bin"
+          ln -sf "$(brew --prefix llvm)/bin/clang" "$RUNNER_TEMP/llvm-bin/clang"
+          ln -sf "$(brew --prefix lld)/bin/ld64.lld" "$RUNNER_TEMP/llvm-bin/ld64.lld"
+          cd upstream
+          XNU_CLANG_DIR="$RUNNER_TEMP/llvm-bin" tools/qemu-root.sh ../dist/root.img
+          ls -lh ../dist/root.img
+
+      - name: Pack riva-xnu-stage2.img (OpenDuet + loader.efi + XNU + Darwin APFS root.img)
         run: |
           python3 scripts/pack_riva_stage2.py \
             --hakios upstream \
             --dtb hardware/riva.dtb \
             --loader dist/loader.efi \
             --kernel dist/mach.development.bcm2837 \
+            --ramdisk dist/root.img \
+            --cmdline "rd=md0 cpus=1 -v serial=3 debug=0x14e keepsyms=1" \
             --out dist
           cd upstream/boot/opencore
           python3 -m Platform.OpenCore info ../../../dist/riva-xnu-stage2.img

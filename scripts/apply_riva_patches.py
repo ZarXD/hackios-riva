@@ -422,6 +422,12 @@ def patch_armv80_cortex_a53(upstream: Path) -> None:
         'sed -i.bak \'s|#error "Expecting CAS implementation of os_atomic_rmw_loop()"|/* ARMv8.0 LL/SC ok */|\' "$XNU_SRC/osfmk/kern/sched_clutch.c"\nFW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
         'allow ARMv8.0 LL/SC os_atomic_rmw_loop in sched_clutch.c',
     )
+    replace_once(
+        upstream / 'tools/qemu-root.sh',
+        'IPHONEOS_DEPLOYMENT_TARGET=16.5 "$L/clang" -target arm64-apple-darwin -O2 -ffreestanding -fno-builtin \\',
+        'IPHONEOS_DEPLOYMENT_TARGET=16.5 "$L/clang" -target arm64-apple-darwin -mcpu=cortex-a53 -mno-outline-atomics -Xclang -target-feature -Xclang -lse -O2 -ffreestanding -fno-builtin \\',
+        'force ARMv8.0-A without LSE for Darwin /sbin/launchd ramdisk',
+    )
 
 
 def main() -> int:
