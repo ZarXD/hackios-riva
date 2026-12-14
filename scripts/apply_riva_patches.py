@@ -400,7 +400,7 @@ gic_v3_irq_sleep_exit(void)
 \t\t__builtin_arm_isb(ISB_SY);
 \t\tgic_cpu_up[cpu] = true;
 \t\tml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
-\t\tprintf("gic: v2, distributor %p, cpu %d (mpidr 0x%x mask 0x%x) gicc %p, vtimer PPI %d\\n",
+\t\tkprintf("gic: v2, distributor %p, cpu %d (mpidr 0x%x mask 0x%x) gicc %p, vtimer PPI %d\\n",
 \t\t    (void *)gicd_base, cpu, gic_v2_phys_id[cpu], gic_v2_target_mask[cpu], (void *)gicr_base, GIC_INTID_VTIMER);
 \t\treturn;
 \t}
@@ -441,8 +441,8 @@ def patch_armv80_cortex_a53(upstream: Path) -> None:
     replace_once(
         upstream / 'kernel/build.sh',
         'FW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
-        'sed -i.bak \'s|#error "Expecting CAS implementation of os_atomic_rmw_loop()"|/* ARMv8.0 LL/SC ok */|\' "$XNU_SRC/osfmk/kern/sched_clutch.c"\npython3 "$HAKIOS/../scripts/patch_video_console_24bit.py" "$XNU_SRC/osfmk/console/video_console.c"\npython3 "$HAKIOS/../scripts/patch_panic_print.py" "$XNU_SRC"\nFW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
-        'allow ARMv8.0 LL/SC in sched_clutch.c and patch video_console.c + debug.c + model_dep.c',
+        'sed -i.bak \'s|#error "Expecting CAS implementation of os_atomic_rmw_loop()"|/* ARMv8.0 LL/SC ok */|\' "$XNU_SRC/osfmk/kern/sched_clutch.c"\npython3 "$HAKIOS/../scripts/patch_video_console_24bit.py" "$XNU_SRC/osfmk/console/video_console.c"\nFW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
+        'allow ARMv8.0 LL/SC in sched_clutch.c and patch 24-bit RGB888 video_console.c',
     )
     replace_once(
         upstream / 'arch/arm64/boot/src/run.c',
@@ -470,24 +470,6 @@ def patch_armv80_cortex_a53(upstream: Path) -> None:
 \t\t\t\tint core = side == 0 ? boot_core + distance : boot_core - distance;
 \t\t\t\tuint64_t mpidr = mpidr_base | ((uint64_t)core << plat->core_shift);''',
         'preserve cluster MPIDR prefix (0x100..0x103) for MSM8917 4-core SMP',
-    )
-    replace_once(
-        upstream / 'arch/arm64/kernel/psci_smp.c',
-        '\tpsci_smp_start_fault.valid = 0;',
-        '\tprintf("smp-dbg: enter start_cpu(%d) phys=0x%x entry=0x%llx hvc=%u\\n", cpu, phys_id, entry, psci_smp_hvc);\n\tpsci_smp_start_fault.valid = 0;',
-        'add smp-dbg enter print',
-    )
-    replace_once(
-        upstream / 'arch/arm64/kernel/psci_smp.c',
-        '\tif (psci_smp_loader_entry != 0) {',
-        '\tprintf("smp-dbg: dcache cleaned, calling PSCI_CPU_ON(0x%x, 0x%llx)\\n", phys_id, psci_smp_loader_entry ? psci_smp_loader_entry : entry);\n\tif (psci_smp_loader_entry != 0) {',
-        'add smp-dbg pre-CPU_ON print',
-    )
-    replace_once(
-        upstream / 'arch/arm64/kernel/psci_smp.c',
-        '\tif (status != 0) {',
-        '\tprintf("smp-dbg: PSCI_CPU_ON returned %lld\\n", status);\n\tif (status != 0) {',
-        'add smp-dbg post-CPU_ON print',
     )
     replace_once(
         upstream / 'tools/qemu-root.sh',
