@@ -131,6 +131,13 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
 gic_send_sgi(uint32_t phys_id, uint32_t sgi)
 {
 \tif (gic_is_v2) {
+\t\tuint32_t my_id = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff);
+\t\tif (phys_id == my_id) {
+\t\t\t/* TargetListFilter=0b10 (self), NSATT=1 (Group 1 NS under Qualcomm TZ) */
+\t\t\tgic_write32(gicd_base + GICD_SGIR, (2u << 24) | (1u << 15) | (sgi & 0xf));
+\t\t\t__builtin_arm_dsb(DSB_SY);
+\t\t\treturn;
+\t\t}
 \t\tuint32_t target = 0;
 \t\tfor (unsigned i = 0; i < MAX_CPUS; i++) {
 \t\t\tif (gic_v2_target_mask[i] != 0 && gic_v2_phys_id[i] == phys_id) {
@@ -141,7 +148,8 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
 \t\tif (target == 0) {
 \t\t\ttarget = 1u << (phys_id & 7);
 \t\t}
-\t\tgic_write32(gicd_base + GICD_SGIR, (target << 16) | (sgi & 0xf));
+\t\t/* NSATT=1 (bit 15) required for Non-Secure Group 1 SGI on GICv2 with TrustZone */
+\t\tgic_write32(gicd_base + GICD_SGIR, (target << 16) | (1u << 15) | (sgi & 0xf));
 \t\t__builtin_arm_dsb(DSB_SY);
 \t\treturn;
 \t}
