@@ -390,8 +390,8 @@ gic_v3_irq_sleep_exit(void)
 
 
 def patch_armv80_cortex_a53(upstream: Path) -> None:
-    # Cortex-A53 (MSM8917) is ARMv8.0-A and does NOT implement PSTATE.PAN (ARMv8.1+).
-    # Remove __ARM_PAN_AVAILABLE__ and clang's +pan target feature so XNU emits pure ARMv8.0.
+    # Cortex-A53 (MSM8917) is ARMv8.0-A: no PSTATE.PAN and no ARMv8.1 LSE atomics (LDADD/CASAL).
+    # Disable __ARM_PAN_AVAILABLE__ and force pure ARMv8.0-A LL/SC atomics across XNU, libfirehose, and libpthread.
     replace_once(
         upstream / 'arch/arm64/include/pexpert/BCM2837.h',
         '#define __ARM_PAN_AVAILABLE__     1',
@@ -401,8 +401,20 @@ def patch_armv80_cortex_a53(upstream: Path) -> None:
     replace_once(
         upstream / 'kernel/patches/0001-build.patch',
         '+MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -Xclang -target-feature -Xclang +pan',
-        '+MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837',
-        'remove +pan compiler flag for Cortex-A53',
+        '+MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -march=armv8-a -mno-outline-atomics -Xclang -target-feature -Xclang -lse',
+        'force ARMv8.0-A without LSE/PAN for Cortex-A53',
+    )
+    replace_once(
+        upstream / 'kernel/build.sh',
+        '-DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0 -DOS_FIREHOSE_SPI=1 -DARM64_BOARD_CONFIG_BCM2837 \\',
+        '-march=armv8-a -mno-outline-atomics -Xclang -target-feature -Xclang -lse -DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0 -DOS_FIREHOSE_SPI=1 -DARM64_BOARD_CONFIG_BCM2837 \\',
+        'force ARMv8.0-A without LSE for libfirehose_kernel.a',
+    )
+    replace_once(
+        upstream / 'kernel/build.sh',
+        '-Dcurrent_uthread=pthread_kext_current_uthread -D__DARWIN_64_BIT_INO_T=1 -DARM64_BOARD_CONFIG_BCM2837 \\',
+        '-march=armv8-a -mno-outline-atomics -Xclang -target-feature -Xclang -lse -Dcurrent_uthread=pthread_kext_current_uthread -D__DARWIN_64_BIT_INO_T=1 -DARM64_BOARD_CONFIG_BCM2837 \\',
+        'force ARMv8.0-A without LSE for libpthread_kext.a',
     )
 
 
