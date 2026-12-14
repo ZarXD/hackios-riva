@@ -586,6 +586,333 @@ def patch_ram_reclaim(upstream: Path) -> None:
     )
 
 
+def patch_a64emu_lse(upstream: Path) -> None:
+    p = upstream / 'arch/arm64/kernel/a64emu.c'
+
+    replace_once(
+        p,
+        '''#include <kern/task.h>
+#include <kern/misc_protos.h>
+#include <arm64/proc_reg.h>
+#include <machine/atomic.h>''',
+        '''#include <kern/task.h>
+#include <kern/locks.h>
+#include <kern/misc_protos.h>
+#include <arm64/proc_reg.h>
+#include <machine/atomic.h>
+
+static LCK_GRP_DECLARE(a64emu_lck_grp, "hakios-a64emu");
+static LCK_MTX_DECLARE(a64emu_lse_mtx, &a64emu_lck_grp);''',
+        'add sleepable mutex for ARMv8.1 LSE atomic emulation',
+    )
+
+    replace_once(
+        p,
+        '''enum {
+\tEMU_RET, EMU_BR, EMU_BLR, EMU_PAC, EMU_PACGA, EMU_LDRA, EMU_RCPC2, EMU_FJCVTZS, EMU_SB, EMU_KINDS
+};
+static const char *const emu_names[EMU_KINDS] = {
+\t"RETAA/RETAB", "BRAA*", "BLRAA*", "PAC/AUT", "PACGA", "LDRAA/LDRAB", "LDAPUR/STLUR", "FJCVTZS", "SB"
+};''',
+        '''enum {
+\tEMU_RET, EMU_BR, EMU_BLR, EMU_PAC, EMU_PACGA, EMU_LDRA, EMU_RCPC2, EMU_FJCVTZS, EMU_SB, EMU_LSE, EMU_KINDS
+};
+static const char *const emu_names[EMU_KINDS] = {
+\t"RETAA/RETAB", "BRAA*", "BLRAA*", "PAC/AUT", "PACGA", "LDRAA/LDRAB", "LDAPUR/STLUR", "FJCVTZS", "SB", "LSE"
+};''',
+        'add EMU_LSE counter',
+    )
+
+    replace_once(
+        p,
+        '''\tif (instr == 0xd50330ffU) {                                     /* SB */
+\t\t*kind = EMU_SB;
+\t\tset_saved_state_pc(ss, pc + 4);
+\t\treturn true;
+\t}
+\treturn false;''',
+        '''\tif (instr == 0xd50330ffU) {                                     /* SB */
+\t\t*kind = EMU_SB;
+\t\tset_saved_state_pc(ss, pc + 4);
+\t\treturn true;
+\t}
+\t/* ARMv8.1 LSE atomic memory ops: LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP (and ST* aliases) */
+\tif ((instr & 0x3f200c00U) == 0x38200000U) {
+\t\tunsigned size = 1U << (instr >> 30);
+\t\tunsigned o3 = (instr >> 15) & 1U;
+\t\tunsigned opc = (instr >> 12) & 7U;
+\t\tif (o3 == 1 && opc != 0) {
+\t\t\treturn false;                                   /* unallocated */
+\t\t}
+\t\tuint64_t address = xreg(ss, rn, true);
+\t\tuint64_t operand = xreg(ss, rm, false);
+\t\tuint64_t mask = (size == 8) ? ~0ULL : ((1ULL << (size * 8)) - 1ULL);
+\t\tuint64_t oldv = 0, newv = 0;
+
+\t\t*kind = EMU_LSE;
+\t\tlck_mtx_lock(&a64emu_lse_mtx);
+\t\t__builtin_arm_dmb(0xb);
+\t\tif (user_load((user_addr_t)address, &oldv, size) != 0) {
+\t\t\tlck_mtx_unlock(&a64emu_lse_mtx);
+\t\t\treturn false;
+\t\t}
+\t\toldv &= mask;
+\t\toperand &= mask;
+\t\tif (o3 == 1) {
+\t\t\tnewv = operand;                                 /* SWP */
+\t\t} else {
+\t\t\tunsigned bits = size * 8;
+\t\t\tint64_t s_old = (int64_t)(oldv << (64 - bits)) >> (64 - bits);
+\t\t\tint64_t s_op  = (int64_t)(operand << (64 - bits)) >> (64 - bits);
+\t\t\tswitch (opc) {
+\t\t\tcase 0: newv = oldv + operand; break;           /* LDADD */
+\t\t\tcase 1: newv = oldv & ~operand; break;          /* LDCLR */
+\t\t\tcase 2: newv = oldv ^ operand; break;           /* LDEOR */
+\t\t\tcase 3: newv = oldv | operand; break;           /* LDSET */
+\t\t\tcase 4: newv = (s_old > s_op) ? oldv : operand; break; /* LDSMAX */
+\t\t\tcase 5: newv = (s_old < s_op) ? oldv : operand; break; /* LDSMIN */
+\t\t\tcase 6: newv = (oldv > operand) ? oldv : operand; break; /* LDUMAX */
+\t\t\tcase 7: newv = (oldv < operand) ? oldv : operand; break; /* LDUMIN */
+\t\t\t}
+\t\t}
+\t\tnewv &= mask;
+\t\tif (user_store((user_addr_t)address, newv, size) != 0) {
+\t\t\tlck_mtx_unlock(&a64emu_lse_mtx);
+\t\t\treturn false;
+\t\t}
+\t\t__builtin_arm_dmb(0xb);
+\t\tlck_mtx_unlock(&a64emu_lse_mtx);
+\t\tset_xreg(ss, rd, oldv, false);
+\t\tset_saved_state_pc(ss, pc + 4);
+\t\treturn true;
+\t}
+\t/* ARMv8.1 LSE Compare-and-Swap: CAS, CASA, CASL, CASAL, CASB, CASH */
+\tif ((instr & 0x3fa07c00U) == 0x08a07c00U) {
+\t\tunsigned size = 1U << (instr >> 30);
+\t\tuint64_t address = xreg(ss, rn, true);
+\t\tuint64_t mask = (size == 8) ? ~0ULL : ((1ULL << (size * 8)) - 1ULL);
+\t\tuint64_t expected = xreg(ss, rm, false) & mask;
+\t\tuint64_t desired = xreg(ss, rd, false) & mask;
+\t\tuint64_t oldv = 0;
+
+\t\t*kind = EMU_LSE;
+\t\tlck_mtx_lock(&a64emu_lse_mtx);
+\t\t__builtin_arm_dmb(0xb);
+\t\tif (user_load((user_addr_t)address, &oldv, size) != 0) {
+\t\t\tlck_mtx_unlock(&a64emu_lse_mtx);
+\t\t\treturn false;
+\t\t}
+\t\toldv &= mask;
+\t\tif (oldv == expected) {
+\t\t\tif (user_store((user_addr_t)address, desired, size) != 0) {
+\t\t\t\tlck_mtx_unlock(&a64emu_lse_mtx);
+\t\t\t\treturn false;
+\t\t\t}
+\t\t}
+\t\t__builtin_arm_dmb(0xb);
+\t\tlck_mtx_unlock(&a64emu_lse_mtx);
+\t\tset_xreg(ss, rm, oldv, false);
+\t\tset_saved_state_pc(ss, pc + 4);
+\t\treturn true;
+\t}
+\t/* ARMv8.1 LSE Compare-and-Swap Pair: CASP, CASPA, CASPL, CASPAL */
+\tif ((instr & 0xbfa07c00U) == 0x08207c00U) {
+\t\tunsigned size = (instr & (1U << 30)) ? 8U : 4U;
+\t\tif ((rm & 1U) || (rd & 1U)) {
+\t\t\treturn false;                                   /* unallocated */
+\t\t}
+\t\tuint64_t address = xreg(ss, rn, true);
+\t\tuint64_t mask = (size == 8) ? ~0ULL : 0xffffffffULL;
+\t\tuint64_t exp0 = xreg(ss, rm, false) & mask;
+\t\tuint64_t exp1 = xreg(ss, rm + 1, false) & mask;
+\t\tuint64_t des0 = xreg(ss, rd, false) & mask;
+\t\tuint64_t des1 = xreg(ss, rd + 1, false) & mask;
+\t\tuint64_t old0 = 0, old1 = 0;
+
+\t\t*kind = EMU_LSE;
+\t\tlck_mtx_lock(&a64emu_lse_mtx);
+\t\t__builtin_arm_dmb(0xb);
+\t\tif (user_load((user_addr_t)address, &old0, size) != 0 ||
+\t\t    user_load((user_addr_t)(address + size), &old1, size) != 0) {
+\t\t\tlck_mtx_unlock(&a64emu_lse_mtx);
+\t\t\treturn false;
+\t\t}
+\t\told0 &= mask;
+\t\told1 &= mask;
+\t\tif (old0 == exp0 && old1 == exp1) {
+\t\t\tif (user_store((user_addr_t)address, des0, size) != 0 ||
+\t\t\t    user_store((user_addr_t)(address + size), des1, size) != 0) {
+\t\t\t\tlck_mtx_unlock(&a64emu_lse_mtx);
+\t\t\t\treturn false;
+\t\t\t}
+\t\t}
+\t\t__builtin_arm_dmb(0xb);
+\t\tlck_mtx_unlock(&a64emu_lse_mtx);
+\t\tset_xreg(ss, rm, old0, false);
+\t\tset_xreg(ss, rm + 1, old1, false);
+\t\tset_saved_state_pc(ss, pc + 4);
+\t\treturn true;
+\t}
+\treturn false;''',
+        'emulate ARMv8.1 LSE LD*/SWP/CAS/CASP in EL0 on Cortex-A53',
+    )
+
+    # Self-test ARMv8.1 LSE emulation from EL0 in /sbin/launchd
+    replace_once(
+        upstream / 'tools/qemu-init/main.c',
+        '\tline("  machine    ", "hw.machine");',
+        '''\tline("  machine    ", "hw.machine");
+\t{
+\t\tvolatile uint64_t slot = 10;
+\t\tregister uint64_t r0 __asm__("x0") = (uint64_t)&slot;
+\t\tregister uint64_t r1 __asm__("x1") = 5;
+\t\tregister uint64_t r2 __asm__("x2") = 0;
+\t\t__asm__ volatile (".inst 0xf8e10002" : "+r"(r2) : "r"(r0), "r"(r1) : "memory"); /* LDADDAL X1, X2, [X0]: old=10, slot=15 */
+\t\tuint64_t ldadd_old = r2, ldadd_val = slot;
+\t\tr1 = 42;
+\t\t__asm__ volatile (".inst 0xf8e18002" : "+r"(r2) : "r"(r0), "r"(r1) : "memory"); /* SWPAL X1, X2, [X0]: old=15, slot=42 */
+\t\tuint64_t swp_old = r2, swp_val = slot;
+\t\tr1 = 42; r2 = 99;
+\t\t__asm__ volatile (".inst 0xc8e1fc02" : "+r"(r1) : "r"(r0), "r"(r2) : "memory"); /* CASAL X1, X2, [X0]: old=42, slot=99 */
+\t\tif (ldadd_old == 10 && ldadd_val == 15 && swp_old == 15 && swp_val == 42 && r1 == 42 && slot == 99) {
+\t\t\tsay("  lse-emu    PASS (LDADD/SWP/CAS)\\n");
+\t\t} else {
+\t\t\tsay("  lse-emu    FAIL\\n");
+\t\t}
+\t}''',
+        'add EL0 ARMv8.1 LSE emulation self-test in /sbin/launchd',
+    )
+
+
+def patch_mini_iomfb_24bit(upstream: Path) -> None:
+    p = upstream / 'drivers/iokit/MiniIOMobileFramebuffer.cpp'
+
+    replace_once(
+        p,
+        '''static void
+toPanel(uint8_t * to, const uint8_t * from, size_t bytes)''',
+        '''static bool gPanel24Bit = false;
+static uint32_t gPanelRowBytes = 0;
+
+static void
+toPanel24(uint8_t * base, const uint8_t * back, int32_t y0, int32_t y1, uint32_t width, uint32_t backRowBytes)
+{
+\tuint32_t dim = hakios_backlight_dim();
+
+\tfor (int32_t y = y0; y < y1; y++) {
+\t\tvolatile uint8_t * out = base + (size_t) y * gPanelRowBytes;
+\t\tconst uint32_t * in = (const uint32_t *) (back + (size_t) y * backRowBytes);
+\t\tfor (uint32_t x = 0; x < width; x++) {
+\t\t\tuint32_t px = (dim >= 256) ? in[x] : dimPixel(in[x], dim);
+\t\t\tout[x * 3 + 0] = (uint8_t) (px & 0xff);
+\t\t\tout[x * 3 + 1] = (uint8_t) ((px >> 8) & 0xff);
+\t\t\tout[x * 3 + 2] = (uint8_t) ((px >> 16) & 0xff);
+\t\t}
+\t}
+}
+
+static void
+toPanel(uint8_t * to, const uint8_t * from, size_t bytes)''',
+        'add 24-bit RGB888 toPanel24 helper',
+    )
+
+    replace_once(
+        p,
+        '''\tfBase = (uint8_t *) vinfo.v_baseaddr;
+\tfPanelWidth = vinfo.v_width;
+\tfPanelHeight = vinfo.v_height;
+\tfRowBytes = vinfo.v_rowbytes;''',
+        '''\tfBase = (uint8_t *) vinfo.v_baseaddr;
+\tfPanelWidth = vinfo.v_width;
+\tfPanelHeight = vinfo.v_height;
+\tgPanel24Bit = (vinfo.v_rowbytes == vinfo.v_width * 3);
+\tgPanelRowBytes = (uint32_t) vinfo.v_rowbytes;
+\tfRowBytes = gPanel24Bit ? (uint32_t) (vinfo.v_width * 4) : (uint32_t) vinfo.v_rowbytes;''',
+        'detect 24-bit RGB888 panel and keep 32-bit internal backbuffer stride',
+    )
+
+    replace_once(
+        p,
+        '\tif (gDoubleBuffer || hakios_backlight_soft()) {',
+        '\tif (gDoubleBuffer || hakios_backlight_soft() || gPanel24Bit) {',
+        'always allocate 32-bit backbuffer for 24-bit RGB888 panel',
+    )
+
+    replace_once(
+        p,
+        '\t\t\t\ttoPanel(fb->fBase + (size_t) y0 * fb->fRowBytes, fb->fBackBuffer + (size_t) y0 * fb->fRowBytes, (size_t) (y1 - y0) * fb->fRowBytes);',
+        '\t\t\t\tif (gPanel24Bit) { toPanel24(fb->fBase, fb->fBackBuffer, y0, y1, fb->fPanelWidth, fb->fRowBytes); } else { toPanel(fb->fBase + (size_t) y0 * fb->fRowBytes, fb->fBackBuffer + (size_t) y0 * fb->fRowBytes, (size_t) (y1 - y0) * fb->fRowBytes); }',
+        '24-bit helper thread toPanel',
+    )
+
+    replace_once(
+        p,
+        '''\tif (fBackBuffer != NULL && fGraphics) {
+\t\ttoPanel(fBase, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
+\t}''',
+        '''\tif (fBackBuffer != NULL && fGraphics) {
+\t\tif (gPanel24Bit) {
+\t\t\ttoPanel24(fBase, fBackBuffer, 0, (int32_t) fPanelHeight, fPanelWidth, fRowBytes);
+\t\t} else {
+\t\t\ttoPanel(fBase, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
+\t\t}
+\t}''',
+        '24-bit redrawForLight toPanel',
+    )
+
+    replace_once(
+        p,
+        '''\t\tbool timely = scanWaitRows(0, (int32_t) fPanelHeight, fScanTarget);
+
+\t\ttoPanel(fBase, fBackBuffer, (size_t) fPanelHeight * fRowBytes);''',
+        '''\t\tbool timely = scanWaitRows(0, (int32_t) fPanelHeight, fScanTarget);
+
+\t\tif (gPanel24Bit) {
+\t\t\ttoPanel24(fBase, fBackBuffer, 0, (int32_t) fPanelHeight, fPanelWidth, fRowBytes);
+\t\t} else {
+\t\t\ttoPanel(fBase, fBackBuffer, (size_t) fPanelHeight * fRowBytes);
+\t\t}''',
+        '24-bit single-thread copyBackBuffer',
+    )
+
+    replace_once(
+        p,
+        '''\ttoPanel(fBase, fBackBuffer, (size_t) (y1 - y0) * fRowBytes);''',
+        '''\tif (gPanel24Bit) {
+\t\ttoPanel24(fBase, fBackBuffer, y0, y1, fPanelWidth, fRowBytes);
+\t} else {
+\t\ttoPanel(fBase, fBackBuffer, (size_t) (y1 - y0) * fRowBytes);
+\t}''',
+        '24-bit thread-0 copyBackBuffer',
+    )
+
+    replace_once(
+        p,
+        '''\tfor (uint32_t y = 0; y < rows; y++) {
+\t\tmemcpy((void *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes), pixels + (size_t) y * rowBytes,
+\t\t    (size_t) columns * 4);
+\t}''',
+        '''\tif (vinfo.v_rowbytes == vinfo.v_width * 3) {
+\t\tfor (uint32_t y = 0; y < rows; y++) {
+\t\t\tvolatile uint8_t * out = (volatile uint8_t *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes);
+\t\t\tconst uint32_t * in = (const uint32_t *) (pixels + (size_t) y * rowBytes);
+\t\t\tfor (uint32_t x = 0; x < columns; x++) {
+\t\t\t\tuint32_t px = in[x];
+\t\t\t\tout[x * 3 + 0] = (uint8_t) (px & 0xff);
+\t\t\t\tout[x * 3 + 1] = (uint8_t) ((px >> 8) & 0xff);
+\t\t\t\tout[x * 3 + 2] = (uint8_t) ((px >> 16) & 0xff);
+\t\t\t}
+\t\t}
+\t} else {
+\t\tfor (uint32_t y = 0; y < rows; y++) {
+\t\t\tmemcpy((void *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes), pixels + (size_t) y * rowBytes,
+\t\t\t    (size_t) columns * 4);
+\t\t}
+\t}''',
+        '24-bit MiniIOMobileFramebufferShow',
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f'Usage: {sys.argv[0]} <path-to-hakios-upstream>', file=sys.stderr)
@@ -596,7 +923,9 @@ def main() -> int:
     patch_armv80_cortex_a53(upstream)
     patch_openduet_24bit(upstream)
     patch_ram_reclaim(upstream)
-    print('All riva GICv2/Cortex-A53/ARMv8.0/24-bit/RAM-reclaim patches applied cleanly.')
+    patch_a64emu_lse(upstream)
+    patch_mini_iomfb_24bit(upstream)
+    print('All riva GICv2/Cortex-A53/ARMv8.0/24-bit/RAM-reclaim/LSE-emu/IOMFB-24bit patches applied cleanly.')
     return 0
 
 
