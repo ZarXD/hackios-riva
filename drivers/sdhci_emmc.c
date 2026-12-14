@@ -31,6 +31,11 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 #define EMMC_GCC_SDCC1_PA       0x01842000ULL
+#define EMMC_GCC_CMD_RCGR_OFF   0x04ULL
+#define EMMC_GCC_CFG_RCGR_OFF   0x08ULL
+#define EMMC_GCC_M_OFF          0x0CULL
+#define EMMC_GCC_N_OFF          0x10ULL
+#define EMMC_GCC_D_OFF          0x14ULL
 #define EMMC_GCC_APPS_CBCR_OFF  0x18ULL
 #define EMMC_GCC_AHB_CBCR_OFF   0x1CULL
 #define EMMC_MSM_PA             0x07824000ULL
@@ -87,6 +92,7 @@ struct emmc_part {
 static LCK_GRP_DECLARE(emmc_lck_grp, "hakios-emmc");
 static LCK_MTX_DECLARE(emmc_lock, &emmc_lck_grp);
 
+static vm_offset_t emmc_gcc_base;
 static vm_offset_t emmc_base;
 static bool emmc_ready;
 static struct emmc_part emmc_parts[EMMC_MAX_PARTS];
@@ -195,19 +201,57 @@ emmc_send_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *resp0)
 	return ETIMEDOUT;
 }
 
+static void
+emmc_set_gcc_rate(bool init_400khz)
+{
+	if (emmc_gcc_base == 0) {
+		return;
+	}
+	volatile uint32_t *cmd_rcgr = (volatile uint32_t *)(emmc_gcc_base + EMMC_GCC_CMD_RCGR_OFF);
+	volatile uint32_t *cfg_rcgr = (volatile uint32_t *)(emmc_gcc_base + EMMC_GCC_CFG_RCGR_OFF);
+	volatile uint32_t *reg_m    = (volatile uint32_t *)(emmc_gcc_base + EMMC_GCC_M_OFF);
+	volatile uint32_t *reg_n    = (volatile uint32_t *)(emmc_gcc_base + EMMC_GCC_N_OFF);
+	volatile uint32_t *reg_d    = (volatile uint32_t *)(emmc_gcc_base + EMMC_GCC_D_OFF);
+
+	if (init_400khz) {
+		/* XO (19.2 MHz, SRC_SEL=0) / 12 (SRC_DIV=23) * (1/4) (MODE=2 dual-edge M=1,N=4,D=2) = 400 kHz */
+		*reg_m = 1U;
+		*reg_n = (~(4U - 1U)) & 0xFFU;
+		*reg_d = (~(2U * 2U)) & 0xFFU;
+		*cfg_rcgr = (2U << 12) | 23U;
+	} else {
+		/* XO (19.2 MHz, SRC_SEL=0) direct bypass (MODE=0, SRC_DIV=1) = 19.2 MHz */
+		*reg_m = 0U;
+		*reg_n = 0U;
+		*reg_d = 0U;
+		*cfg_rcgr = 0x00000001U;
+	}
+	__builtin_arm_dsb(0xf);
+	*cmd_rcgr = (*cmd_rcgr) | 1U; /* UPDATE */
+	__builtin_arm_dsb(0xf);
+	uint64_t dl = emmc_deadline_us(50000);
+	while (mach_absolute_time() < dl) {
+		if (((*cmd_rcgr) & 1U) == 0) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+}
+
 static int
 emmc_card_init(void)
 {
 	uint32_t resp = 0;
 
-	/* Drop to 1-bit bus width, clear UHS/HS200 mode, enable SDHCI clock divider (MCLK_SEL=0) */
+	/* Drop to 1-bit bus width, clear UHS/HS200 mode, and set real GCC clock to 400 kHz */
 	uint32_t vspec = rd32(0x10C);
-	wr32(0x10C, vspec & ~0x00000300U); /* CORE_HC_MCLK_SEL = 0b00 (use SDHCI divider) */
+	wr32(0x10C, vspec & ~0x00000300U); /* CORE_HC_MCLK_SEL = 0b00 */
 	uint32_t acmd_hc2 = rd32(0x3C);
 	wr32(0x3C, acmd_hc2 & ~0x00070000U); /* HOST_CONTROL2.UHS_MODE_SEL = 0 (legacy/DS) */
 	uint32_t hctl = rd32(SDHCI_HOST_CONTROL);
 	wr32(SDHCI_HOST_CONTROL, hctl & ~0x00000026U); /* clear 8-bit, 4-bit, HS */
-	emmc_set_clock(0x100); /* /512 -> ~390 kHz from 200 MHz */
+	emmc_set_gcc_rate(true);
+	emmc_set_clock(0); /* pass GCC 400 kHz through */
 
 	/* CMD0: GO_IDLE_STATE (no response) */
 	if (emmc_send_cmd(0, 0, 0x00, NULL) != 0) {
@@ -229,7 +273,8 @@ emmc_card_init(void)
 		}
 	}
 	if (!ready) {
-		printf("emmc: CMD1 timeout resp=0x%x\n", resp);
+		printf("emmc: CMD1 timeout resp=0x%x istat=0x%x pstate=0x%x\n",
+		    resp, rd32(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
 		return ETIMEDOUT;
 	}
 
@@ -257,9 +302,10 @@ emmc_card_init(void)
 		return EIO;
 	}
 
-	/* Raise clock to safe data transfer rate (~25 MHz: /8 -> div=4) */
-	emmc_set_clock(4);
-	printf("emmc: card init OK (RCA=1, TRAN, 512B, 1-bit safe clock)\n");
+	/* Switch GCC clock to 19.2 MHz XO bypass for fast, tuning-free data transfer */
+	emmc_set_gcc_rate(false);
+	emmc_set_clock(0);
+	printf("emmc: card init OK (RCA=1, TRAN, 512B, 19.2 MHz)\n");
 	return 0;
 }
 
@@ -605,6 +651,7 @@ hakios_emmc_init(void)
 
 	/* Ensure GCC_SDCC1_APPS_CLK (0x01842018) and AHB_CLK (0x0184201C) are enabled */
 	vm_offset_t gcc_base = ml_io_map(EMMC_GCC_SDCC1_PA, EMMC_MMIO_SIZE);
+	emmc_gcc_base = gcc_base;
 	uint32_t gcc_before = 0, gcc_after = 0;
 	if (gcc_base != 0) {
 		volatile uint32_t *apps_cbcr = (volatile uint32_t *)(gcc_base + EMMC_GCC_APPS_CBCR_OFF);
