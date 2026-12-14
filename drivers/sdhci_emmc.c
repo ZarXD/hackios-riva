@@ -508,18 +508,51 @@ hakios_emmc_init(void)
 	uint32_t pwrctl_before = *msm_pwrctl_stat;
 	__builtin_arm_dsb(0xf);
 
-	/* Enable SDHCI Host Controller Mode (HC_MODE_EN | FF_CLK_SW_RST_DIS) */
+	/* 1. Enable SDHCI Host Controller Mode (HC_MODE_EN | FF_CLK_SW_RST_DIS) */
 	if ((hc_before & 1U) == 0) {
 		*msm_hc_mode = hc_before | 0x2001U;
 		__builtin_arm_dsb(0xf);
 	}
-	/* Acknowledge any pending Qualcomm power-control handshake so CMD/DAT lines unstall */
+	/* 2. Acknowledge any pending Qualcomm power-control handshake */
 	if (pwrctl_before != 0) {
 		*msm_pwrctl_clr = pwrctl_before;
 		__builtin_arm_dsb(0xf);
 		*msm_pwrctl_ctl = 0x1U; /* CORE_PWRCTL_BUS_SUCCESS */
 		__builtin_arm_dsb(0xf);
 	}
+
+	/* 3. Re-enable Bus Power (0x0B = 1.8V + ON) and 8-bit width (0x20) if HC_MODE reset them */
+	uint32_t hctl_cur = rd32(SDHCI_HOST_CONTROL);
+	if (((hctl_cur >> 8) & 0xFFU) == 0) {
+		wr32(SDHCI_HOST_CONTROL, (hctl_cur & 0xFFFF00FFU) | (0x0BU << 8));
+		uint64_t pdl = emmc_deadline_us(50000);
+		while (mach_absolute_time() < pdl) {
+			uint32_t ps = *msm_pwrctl_stat;
+			if (ps != 0) {
+				*msm_pwrctl_clr = ps;
+				__builtin_arm_dsb(0xf);
+				*msm_pwrctl_ctl = 0x1U;
+				__builtin_arm_dsb(0xf);
+				break;
+			}
+			__asm__ volatile ("yield");
+		}
+	}
+
+	/* 4. Re-enable Internal Clock + SD Clock (bits 0 and 2 of CLOCK_CONTROL) */
+	uint32_t clk_cur = rd32(SDHCI_CLOCK_CONTROL);
+	if ((clk_cur & 0x05U) != 0x05U) {
+		wr32(SDHCI_CLOCK_CONTROL, (clk_cur & 0xFFFF0000U) | (clk_cur & 0xFF00U) | 0x01U);
+		uint64_t cdl = emmc_deadline_us(50000);
+		while (mach_absolute_time() < cdl) {
+			if (rd32(SDHCI_CLOCK_CONTROL) & 0x02U) {
+				break;
+			}
+			__asm__ volatile ("yield");
+		}
+		wr32(SDHCI_CLOCK_CONTROL, rd32(SDHCI_CLOCK_CONTROL) | 0x04U);
+	}
+
 	uint32_t hc_after = *msm_hc_mode;
 	uint32_t pwrctl_after = *msm_pwrctl_stat;
 
