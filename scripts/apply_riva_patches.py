@@ -389,6 +389,23 @@ gic_v3_irq_sleep_exit(void)
     )
 
 
+def patch_armv80_cortex_a53(upstream: Path) -> None:
+    # Cortex-A53 (MSM8917) is ARMv8.0-A and does NOT implement PSTATE.PAN (ARMv8.1+).
+    # Remove __ARM_PAN_AVAILABLE__ and clang's +pan target feature so XNU emits pure ARMv8.0.
+    replace_once(
+        upstream / 'arch/arm64/include/pexpert/BCM2837.h',
+        '#define __ARM_PAN_AVAILABLE__     1',
+        '/* #define __ARM_PAN_AVAILABLE__ 1 -- disabled for ARMv8.0 Cortex-A53 (riva/MSM8917) */',
+        'disable __ARM_PAN_AVAILABLE__ for Cortex-A53',
+    )
+    replace_once(
+        upstream / 'kernel/patches/0001-build.patch',
+        '+MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837 -Xclang -target-feature -Xclang +pan',
+        '+MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837',
+        'remove +pan compiler flag for Cortex-A53',
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f'Usage: {sys.argv[0]} <path-to-hakios-upstream>', file=sys.stderr)
@@ -396,7 +413,8 @@ def main() -> int:
     upstream = Path(sys.argv[1]).resolve()
     patch_return_c(upstream)
     patch_gic_v3_irq_c(upstream)
-    print('All riva GICv2/Cortex-A53 patches applied cleanly.')
+    patch_armv80_cortex_a53(upstream)
+    print('All riva GICv2/Cortex-A53/ARMv8.0 patches applied cleanly.')
     return 0
 
 
