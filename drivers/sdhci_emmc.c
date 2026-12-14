@@ -249,13 +249,38 @@ emmc_card_init(void)
 {
 	uint32_t resp = 0;
 
-	/* Drop to 1-bit bus width, clear UHS/HS200 mode, and set real GCC clock to 400 kHz */
+	/* Full SDHCI_RESET_ALL (0x01 at byte 0x2F) to clear any LK HS200/DLL/CQE state */
+	wr32(SDHCI_CLOCK_CONTROL, (rd32(SDHCI_CLOCK_CONTROL) & 0x00FFFFFFU) | (0x01U << 24));
+	uint64_t rdl = emmc_deadline_us(50000);
+	while (mach_absolute_time() < rdl) {
+		if (((rd32(SDHCI_CLOCK_CONTROL) >> 24) & 0x01U) == 0) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+	/* Re-apply BUS_POWER=0x0B (1.8V + ON) and ACK Qualcomm CORE_PWRCTL */
+	volatile uint32_t *msm_pwrctl_stat = (volatile uint32_t *)((emmc_base - EMMC_SDHCI_OFF) + 0xDC);
+	volatile uint32_t *msm_pwrctl_clr  = (volatile uint32_t *)((emmc_base - EMMC_SDHCI_OFF) + 0xE4);
+	volatile uint32_t *msm_pwrctl_ctl  = (volatile uint32_t *)((emmc_base - EMMC_SDHCI_OFF) + 0xE8);
+	wr32(SDHCI_HOST_CONTROL, 0x00000B00U); /* 1-bit, non-HS, PWR=0x0B (1.8V + ON) */
+	uint64_t pdl = emmc_deadline_us(50000);
+	while (mach_absolute_time() < pdl) {
+		uint32_t ps = *msm_pwrctl_stat;
+		if (ps != 0) {
+			*msm_pwrctl_clr = ps;
+			__builtin_arm_dsb(0xf);
+			*msm_pwrctl_ctl = 0x1U;
+			__builtin_arm_dsb(0xf);
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+
+	/* Clear HS200/DLL tuning bits [4:0], set CORE_HC_MCLK_SEL_DFLT (2 << 8), keep 1.8V IO_PAD (1 << 16) */
 	uint32_t vspec = rd32(0x10C);
-	wr32(0x10C, (vspec & ~0x00000300U) | (2U << 8)); /* CORE_HC_MCLK_SEL_DFLT (2 << 8) */
+	wr32(0x10C, (vspec & ~0x0000031FU) | (2U << 8) | (1U << 16));
 	uint32_t acmd_hc2 = rd32(0x3C);
 	wr32(0x3C, acmd_hc2 & ~0x00070000U); /* HOST_CONTROL2.UHS_MODE_SEL = 0 (legacy/DS) */
-	uint32_t hctl = rd32(SDHCI_HOST_CONTROL);
-	wr32(SDHCI_HOST_CONTROL, hctl & ~0x00000026U); /* clear 8-bit, 4-bit, HS */
 	emmc_set_gcc_rate(true);
 	emmc_set_clock(0); /* pass GCC 400 kHz through */
 	uint32_t rcgr_cmd = emmc_gcc_base ? *(volatile uint32_t *)(emmc_gcc_base + EMMC_GCC_CMD_RCGR_OFF) : 0;
