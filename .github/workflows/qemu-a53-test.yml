@@ -57,12 +57,30 @@ jobs:
           print(f'Wrote qemu-duet.bin: {len(blob)} bytes')
           PY
 
-          echo "=== Booting in QEMU: -M virt,gic-version=2 -cpu cortex-a53 -m 4G ==="
-          timeout 45 qemu-system-aarch64 \
+          echo "=== Test 1: Cortex-A53 + GICv2 with -d int (capture exact exception!) ==="
+          timeout 15 qemu-system-aarch64 \
             -M virt,gic-version=2 \
             -cpu cortex-a53 \
             -m 4G \
             -kernel qemu-duet.bin \
             -display none \
-            -serial mon:stdio \
+            -serial file:serial-a53.log \
+            -d int,cpu_reset \
+            -D qemu-int-a53.log \
             -no-reboot || true
+          echo "--- serial-a53.log ---"
+          cat serial-a53.log || true
+          echo "--- qemu-int-a53.log (first 80 lines) ---"
+          head -n 80 qemu-int-a53.log || true
+
+          echo "=== Test 2: Cortex-A76 + GICv2 (verify our GICv2 driver!) ==="
+          timeout 25 qemu-system-aarch64 \
+            -M virt,gic-version=2 \
+            -cpu cortex-a76 \
+            -m 4G \
+            -kernel qemu-duet.bin \
+            -display none \
+            -serial file:serial-a76.log \
+            -no-reboot || true
+          echo "--- serial-a76.log (last 80 lines) ---"
+          tail -n 80 serial-a76.log || true
