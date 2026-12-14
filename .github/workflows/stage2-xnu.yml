@@ -6,6 +6,7 @@ on:
     paths:
       - 'board/riva/**'
       - 'scripts/apply_riva_patches.py'
+      - 'scripts/patch_video_console_24bit.py'
       - 'scripts/pack_riva_stage2.py'
       - '.github/workflows/stage2-xnu.yml'
   workflow_dispatch:

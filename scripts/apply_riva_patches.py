@@ -419,8 +419,14 @@ def patch_armv80_cortex_a53(upstream: Path) -> None:
     replace_once(
         upstream / 'kernel/build.sh',
         'FW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
-        'sed -i.bak \'s|#error "Expecting CAS implementation of os_atomic_rmw_loop()"|/* ARMv8.0 LL/SC ok */|\' "$XNU_SRC/osfmk/kern/sched_clutch.c"\nFW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
-        'allow ARMv8.0 LL/SC os_atomic_rmw_loop in sched_clutch.c',
+        'sed -i.bak \'s|#error "Expecting CAS implementation of os_atomic_rmw_loop()"|/* ARMv8.0 LL/SC ok */|\' "$XNU_SRC/osfmk/kern/sched_clutch.c"\npython3 "$HAKIOS/../scripts/patch_video_console_24bit.py" "$XNU_SRC/osfmk/console/video_console.c"\nFW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
+        'allow ARMv8.0 LL/SC in sched_clutch.c and patch 24-bit RGB888 video_console.c',
+    )
+    replace_once(
+        upstream / 'arch/arm64/boot/src/run.c',
+        '\t\tba->video.v_rowBytes = SCREEN.stride;',
+        '\t\tba->video.v_rowBytes = (SCREEN.width == 720 && SCREEN.height == 1280) ? (SCREEN.width * 3) : SCREEN.stride;',
+        'set 24-bit rowBytes (720*3) for riva LK splash framebuffer',
     )
     replace_once(
         upstream / 'tools/qemu-root.sh',
