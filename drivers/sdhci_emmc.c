@@ -30,8 +30,9 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
-#define EMMC_SDHCI_PA           0x07824900ULL
-#define EMMC_SDHCI_SIZE         0x1000ULL
+#define EMMC_MSM_PA             0x07824000ULL
+#define EMMC_SDHCI_OFF          0x900ULL
+#define EMMC_MMIO_SIZE          0x1000ULL
 #define EMMC_SECTOR_SIZE        512U
 #define EMMC_MAX_PARTS          64
 
@@ -137,15 +138,16 @@ emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 		return EBUSY;
 	}
 
-	/* All 32-bit aligned writes (Qualcomm sdhci-msm AHB requirement) */
+	/* All 32-bit aligned writes (Qualcomm sdhci-msm AHB requirement).
+	 * Do NOT touch SDHCI_CLOCK_CONTROL (0x2C) -- LK already configured clocks and
+	 * touching 0x2C triggers Qualcomm PWRCTL handshake stall on MSM8917. */
 	wr32(SDHCI_INT_STATUS, 0xFFFFFFFFU);
 	wr32(SDHCI_INT_ENABLE, 0xFFFF0033U);     /* ERR_EN=0xFFFF, NORM_EN=CMD|XFER|BUF_RD_READY */
 	wr32(SDHCI_SIGNAL_ENABLE, 0x00000000U);  /* pure polling, no IRQ */
 
-	/* Set timeout control byte (0x2E) = 0x0E while keeping clock control (0x2C..0x2D) */
-	uint32_t clk_to = rd32(SDHCI_CLOCK_CONTROL);
-	wr32(SDHCI_CLOCK_CONTROL, (clk_to & 0x0000FFFFU) | (0x0EU << 16));
-
+	if (lba == 1) {
+		printf("emmc: sending CMD17 lba=1...\n");
+	}
 	/* PIO single-block read (512 bytes): combined 32-bit writes */
 	wr32(SDHCI_BLOCK_SIZE, (1U << 16) | EMMC_SECTOR_SIZE);
 	wr32(SDHCI_ARGUMENT, (uint32_t)lba);
@@ -173,6 +175,9 @@ emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 		    (unsigned long long)lba, rd32(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
 		emmc_reset_lines();
 		return ETIMEDOUT;
+	}
+	if (lba == 1) {
+		printf("emmc: CMD17 cmd_complete resp0=0x%x\n", rd32(SDHCI_RESPONSE0));
 	}
 
 	/* Wait for BUFFER_READ_READY */
@@ -446,11 +451,12 @@ hakios_emmc_init(void)
 		return;
 	}
 
-	emmc_base = ml_io_map(EMMC_SDHCI_PA, EMMC_SDHCI_SIZE);
-	if (emmc_base == 0) {
-		printf("emmc: ml_io_map(0x%llx) failed\n", (unsigned long long)EMMC_SDHCI_PA);
+	vm_offset_t msm_base = ml_io_map(EMMC_MSM_PA, EMMC_MMIO_SIZE);
+	if (msm_base == 0) {
+		printf("emmc: ml_io_map(0x%llx) failed\n", (unsigned long long)EMMC_MSM_PA);
 		return;
 	}
+	emmc_base = msm_base + EMMC_SDHCI_OFF;
 
 	uint16_t ver = (uint16_t)(rd32(0xFC) >> 16);
 	uint32_t caps = rd32(SDHCI_CAPABILITIES);
@@ -459,7 +465,7 @@ hakios_emmc_init(void)
 	uint16_t clk = (uint16_t)(rd32(SDHCI_CLOCK_CONTROL) & 0xFFFFU);
 	uint8_t pwr = (uint8_t)((hctl >> 8) & 0xFFU);
 	printf("emmc: sdhci-msm at 0x%llx ver=0x%x caps=0x%x pstate=0x%x hctl=0x%x clk=0x%x pwr=0x%x\n",
-	    (unsigned long long)EMMC_SDHCI_PA, ver, caps, pstate, hctl, clk, pwr);
+	    (unsigned long long)(EMMC_MSM_PA + EMMC_SDHCI_OFF), ver, caps, pstate, hctl, clk, pwr);
 
 	uint8_t hdr[EMMC_SECTOR_SIZE];
 	lck_mtx_lock(&emmc_lock);
