@@ -200,7 +200,11 @@ emmc_card_init(void)
 {
 	uint32_t resp = 0;
 
-	/* Drop to 1-bit bus width and safe ~400 kHz identification clock */
+	/* Drop to 1-bit bus width, clear UHS/HS200 mode, enable SDHCI clock divider (MCLK_SEL=0) */
+	uint32_t vspec = rd32(0x10C);
+	wr32(0x10C, vspec & ~0x00000300U); /* CORE_HC_MCLK_SEL = 0b00 (use SDHCI divider) */
+	uint32_t acmd_hc2 = rd32(0x3C);
+	wr32(0x3C, acmd_hc2 & ~0x00070000U); /* HOST_CONTROL2.UHS_MODE_SEL = 0 (legacy/DS) */
 	uint32_t hctl = rd32(SDHCI_HOST_CONTROL);
 	wr32(SDHCI_HOST_CONTROL, hctl & ~0x00000026U); /* clear 8-bit, 4-bit, HS */
 	emmc_set_clock(0x100); /* /512 -> ~390 kHz from 200 MHz */
