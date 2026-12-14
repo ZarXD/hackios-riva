@@ -82,7 +82,7 @@ jobs:
             --loader dist/loader.efi \
             --kernel dist/mach.development.bcm2837 \
             --ramdisk dist/root.img \
-            --cmdline "rd=md0 cpus=1 -v serial=3 debug=0x14e keepsyms=1" \
+            --cmdline "rd=md0 cpus=4 -v serial=3 debug=0x14e keepsyms=1" \
             --out dist
           cd upstream/boot/opencore
           python3 -m Platform.OpenCore info ../../../dist/riva-xnu-stage2.img

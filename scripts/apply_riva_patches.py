@@ -89,8 +89,10 @@ def patch_gic_v3_irq_c(upstream: Path) -> None:
         p,
         '''static vm_offset_t gicd_base, gicr_base;''',
         '''static vm_offset_t gicd_base, gicr_base;
-static bool gic_is_v2;''',
-        'add gic_is_v2 flag',
+static bool gic_is_v2;
+static uint8_t gic_v2_target_mask[MAX_CPUS];
+static uint32_t gic_v2_phys_id[MAX_CPUS];''',
+        'add gic_is_v2 flag and per-CPU GICv2 target masks',
     )
 
     replace_once(
@@ -129,7 +131,16 @@ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
 gic_send_sgi(uint32_t phys_id, uint32_t sgi)
 {
 \tif (gic_is_v2) {
-\t\tuint32_t target = 1u << (phys_id & 7);
+\t\tuint32_t target = 0;
+\t\tfor (unsigned i = 0; i < MAX_CPUS; i++) {
+\t\t\tif (gic_v2_target_mask[i] != 0 && gic_v2_phys_id[i] == phys_id) {
+\t\t\t\ttarget = gic_v2_target_mask[i];
+\t\t\t\tbreak;
+\t\t\t}
+\t\t}
+\t\tif (target == 0) {
+\t\t\ttarget = 1u << (phys_id & 7);
+\t\t}
 \t\tgic_write32(gicd_base + GICD_SGIR, (target << 16) | (sgi & 0xf));
 \t\t__builtin_arm_dsb(DSB_SY);
 \t\treturn;
@@ -358,6 +369,9 @@ gic_v3_irq_sleep_exit(void)
 \t__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);''',
         '''\tgic_is_v2 = (((__builtin_arm_rsr64("ID_AA64PFR0_EL1") >> 24) & 0xf) == 0);
 \tif (gic_is_v2) {
+\t\tuint8_t my_mask = *(volatile uint8_t *)(gicd_base + GICD_ITARGETSR(0));
+\t\tgic_v2_target_mask[cpu] = my_mask ? my_mask : (uint8_t)(1u << (cpu & 7));
+\t\tgic_v2_phys_id[cpu] = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff);
 \t\tif (ml_get_cpu_count() > 1) {
 \t\t\tuint32_t sgis = (1u << GIC_SGI_SIGNAL) | (1u << GIC_SGI_STOP);
 \t\t\tgic_write32(gicd_base + GICD_ICACTIVER(0), sgis);
@@ -378,8 +392,8 @@ gic_v3_irq_sleep_exit(void)
 \t\t__builtin_arm_isb(ISB_SY);
 \t\tgic_cpu_up[cpu] = true;
 \t\tml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
-\t\tkprintf("gic: v2, distributor %p, cpu %d's gicc %p, virtual timer on PPI %d\\n",
-\t\t    (void *)gicd_base, cpu, (void *)gicr_base, GIC_INTID_VTIMER);
+\t\tkprintf("gic: v2, distributor %p, cpu %d (mpidr 0x%x mask 0x%x) gicc %p, vtimer PPI %d\\n",
+\t\t    (void *)gicd_base, cpu, gic_v2_phys_id[cpu], gic_v2_target_mask[cpu], (void *)gicr_base, GIC_INTID_VTIMER);
 \t\treturn;
 \t}
 
