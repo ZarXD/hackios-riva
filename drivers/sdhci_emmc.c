@@ -499,8 +499,30 @@ hakios_emmc_init(void)
 	}
 	emmc_base = msm_base + EMMC_SDHCI_OFF;
 
-	uint32_t hc_mode = *(volatile uint32_t *)(msm_base + 0x78);
-	uint32_t pwrctl = *(volatile uint32_t *)(msm_base + 0xDC);
+	volatile uint32_t *msm_hc_mode = (volatile uint32_t *)(msm_base + 0x78);
+	volatile uint32_t *msm_pwrctl_stat = (volatile uint32_t *)(msm_base + 0xDC);
+	volatile uint32_t *msm_pwrctl_clr = (volatile uint32_t *)(msm_base + 0xE4);
+	volatile uint32_t *msm_pwrctl_ctl = (volatile uint32_t *)(msm_base + 0xE8);
+
+	uint32_t hc_before = *msm_hc_mode;
+	uint32_t pwrctl_before = *msm_pwrctl_stat;
+	__builtin_arm_dsb(0xf);
+
+	/* Enable SDHCI Host Controller Mode (HC_MODE_EN | FF_CLK_SW_RST_DIS) */
+	if ((hc_before & 1U) == 0) {
+		*msm_hc_mode = hc_before | 0x2001U;
+		__builtin_arm_dsb(0xf);
+	}
+	/* Acknowledge any pending Qualcomm power-control handshake so CMD/DAT lines unstall */
+	if (pwrctl_before != 0) {
+		*msm_pwrctl_clr = pwrctl_before;
+		__builtin_arm_dsb(0xf);
+		*msm_pwrctl_ctl = 0x1U; /* CORE_PWRCTL_BUS_SUCCESS */
+		__builtin_arm_dsb(0xf);
+	}
+	uint32_t hc_after = *msm_hc_mode;
+	uint32_t pwrctl_after = *msm_pwrctl_stat;
+
 	uint32_t vspec = rd32(0x10C);
 	uint16_t ver = (uint16_t)(rd32(0xFC) >> 16);
 	uint32_t caps = rd32(SDHCI_CAPABILITIES);
@@ -510,8 +532,9 @@ hakios_emmc_init(void)
 	uint8_t pwr = (uint8_t)((hctl >> 8) & 0xFFU);
 	printf("emmc: sdhci-msm ver=0x%x pstate=0x%x hctl=0x%x clk=0x%x pwr=0x%x\n",
 	    ver, pstate, hctl, clk, pwr);
-	printf("emmc: gcc_apps=0x%x->0x%x hc_mode=0x%x pwrctl=0x%x vspec=0x%x caps=0x%x\n",
-	    gcc_before, gcc_after, hc_mode, pwrctl, vspec, caps);
+	printf("emmc: gcc=0x%x->0x%x hc=0x%x->0x%x pwrctl=0x%x->0x%x vspec=0x%x\n",
+	    gcc_before, gcc_after, hc_before, hc_after, pwrctl_before, pwrctl_after, vspec);
+	(void)caps;
 
 	uint8_t hdr[EMMC_SECTOR_SIZE];
 	lck_mtx_lock(&emmc_lock);
