@@ -1,0 +1,98 @@
+0006c000-0006c1ff : phy_csr
+  0006c000-0006c1ff : phy_csr
+    0006c000-0006c1ff : phy_csr
+000a4000-000a4fff : tsens_eeprom_physical
+004a8000-004a8fff : tsens_srot_physical
+004a9000-004a9fff : tsens_tm_physical
+004ab000-004ab003 : pshold-base
+01000000-012fffff : pinctrl_regs
+01800000-0187ffff : cc_base
+01c00000-01c0ffff : kgsl-3d0
+01e00000-01e3ffff : base
+01f00000-01f0ffff : base
+0200a000-0200c0ff : cnfg
+0200f000-0200ffff : core
+02400000-02bfffff : chnls
+02c00000-033fffff : obsrvr
+03800000-039fffff : intr
+04020000-0402003f : rmb_base
+04080000-040800ff : qdsp6_base
+06002000-06002fff : stm-base
+  06002000-06002fff : stm-base
+06003000-06003fff : tpda-base
+  06003000-06003fff : tpda-base
+06010000-06010fff : cti-base
+06011000-06011fff : cti-base
+06012000-06012fff : cti-base
+06013000-06013fff : cti-base
+06014000-06014fff : cti-base
+06015000-06015fff : cti-base
+06016000-06016fff : cti-base
+06017000-06017fff : cti-base
+06018000-06018fff : cti-base
+06019000-06019fff : cti-base
+0601a000-0601afff : cti-base
+0601b000-0601bfff : cti-base
+0601c000-0601cfff : cti-base
+0601d000-0601dfff : cti-base
+0601e000-0601efff : cti-base
+0601f000-0601ffff : cti-base
+06021000-06021fff : funnel-base
+  06021000-06021fff : funnel-base
+06026000-06026fff : replicator-base
+  06026000-06026fff : replicator-base
+06027000-06027fff : tmc-base
+  06027000-06027fff : tmc-base
+06028000-06028fff : tmc-base
+06100000-06100fff : funnel-base
+  06100000-06100fff : funnel-base
+0610c000-0610cfff : cti-base
+06110000-06110fff : tpdm-base
+  06110000-06110fff : tpdm-base
+06120000-06120fff : funnel-base
+  06120000-06120fff : funnel-base
+06124000-06124fff : cti-base
+06130000-06130fff : funnel-base
+  06130000-06130fff : funnel-base
+06132000-06132fff : funnel-base
+  06132000-06132fff : funnel-base
+0613c000-0613cfff : cti-base
+061a1000-061a1fff : funnel-base
+  061a1000-061a1fff : funnel-base
+061b8000-061b8fff : cti-base
+061b9000-061b9fff : cti-base
+061ba000-061bafff : cti-base
+061bb000-061bbfff : cti-base
+061bc000-061bcfff : etm@61bc000
+061bd000-061bdfff : etm@61bd000
+061be000-061befff : etm@61be000
+061bf000-061bffff : etm@61bf000
+07824900-07824dff : hc_mem
+07864900-07864dff : hc_mem
+078b6000-078b65ff : 78b6000.i2c
+078b7000-078b75ff : 78b7000.i2c
+078db000-078db3ff : core
+  078db000-078db3ff : core
+07af5000-07af55ff : 7af5000.i2c
+07af7000-07af75ff : spi_qsd
+09280000-093fffff : stm-stimulus-base
+0b011050-0b011057 : apcs-c1-rcg-base
+0b016000-0b016033 : apcs_pll1
+0b017000-0b017fff : msm-watchdog
+0b121000-0b121fff : arch_mem_timer
+80000000-849fffff : System RAM
+  80080000-81dfffff : Kernel code
+  81e00000-81ffffff : reserved
+  82000000-825f9fff : Kernel data
+  83400000-8346ffff : reserved
+  83600000-84695fff : reserved
+8d500000-ffffffff : System RAM
+  8f800000-913fffff : reserved
+  b0000000-b07fffff : reserved
+  fb200000-ff4d4fff : reserved
+  ff4e2000-ff6c1fff : reserved
+  ff6c4000-ff6c4fff : reserved
+  ff6c5000-ff6c5fff : reserved
+  ff6c6000-ff6c8fff : reserved
+  ff6c9000-ff7fffff : reserved
+  ff800000-ffffffff : reserved

@@ -1,0 +1,7 @@
+backups/
+upstream/
+out/
+*.img
+*.bin
+*.ipsw
+*.dmg

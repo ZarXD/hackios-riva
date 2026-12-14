@@ -1,0 +1,56 @@
+name: Stage 1 - OpenDuet & Loader (riva)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-stage1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout hackios-riva
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang lld llvm device-tree-compiler python3
+
+      - name: Decompile riva.dtb to riva.dts
+        run: |
+          mkdir -p dist
+          dtc -I dtb -O dts -o dist/riva.dts hardware/riva.dtb
+          ls -lh dist/riva.dts
+
+      - name: Shallow-clone HakiOS upstream
+        run: |
+          git clone --depth 1 https://github.com/oosexgang/hakios-xnu-kernel.git upstream
+
+      - name: Build HakiOS loader.efi
+        run: |
+          cd upstream
+          arch/arm64/boot/build.sh
+          cp arch/arm64/boot/loader.efi ../dist/loader.efi
+          ls -lh ../dist/loader.efi
+
+      - name: Build OpenDuet and pack Stage 1 boot images for riva
+        run: |
+          python3 scripts/pack_riva_stage1.py \
+            --hakios upstream \
+            --dtb hardware/riva.dtb \
+            --loader dist/loader.efi \
+            --out dist
+
+      - name: Inspect generated images
+        run: |
+          cd upstream/boot/opencore
+          python3 -m Platform.OpenCore info ../../../dist/riva-openduet-only.img
+          python3 -m Platform.OpenCore info ../../../dist/riva-loader.img
+
+      - name: Upload Stage 1 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: riva-stage1-boot
+          path: dist/
