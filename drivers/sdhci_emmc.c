@@ -30,6 +30,9 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
+#define EMMC_GCC_SDCC1_PA       0x01842000ULL
+#define EMMC_GCC_APPS_CBCR_OFF  0x18ULL
+#define EMMC_GCC_AHB_CBCR_OFF   0x1CULL
 #define EMMC_MSM_PA             0x07824000ULL
 #define EMMC_SDHCI_OFF          0x900ULL
 #define EMMC_MMIO_SIZE          0x1000ULL
@@ -468,6 +471,27 @@ hakios_emmc_init(void)
 		return;
 	}
 
+	/* Ensure GCC_SDCC1_APPS_CLK (0x01842018) and AHB_CLK (0x0184201C) are enabled */
+	vm_offset_t gcc_base = ml_io_map(EMMC_GCC_SDCC1_PA, EMMC_MMIO_SIZE);
+	uint32_t gcc_before = 0, gcc_after = 0;
+	if (gcc_base != 0) {
+		volatile uint32_t *apps_cbcr = (volatile uint32_t *)(gcc_base + EMMC_GCC_APPS_CBCR_OFF);
+		volatile uint32_t *ahb_cbcr = (volatile uint32_t *)(gcc_base + EMMC_GCC_AHB_CBCR_OFF);
+		gcc_before = *apps_cbcr;
+		__builtin_arm_dsb(0xf);
+		*ahb_cbcr = (*ahb_cbcr) | 1U;
+		*apps_cbcr = gcc_before | 1U;
+		__builtin_arm_dsb(0xf);
+		uint64_t dl = emmc_deadline_us(50000);
+		while (mach_absolute_time() < dl) {
+			gcc_after = *apps_cbcr;
+			if ((gcc_after & 0x80000000U) == 0) {
+				break;
+			}
+			__asm__ volatile ("yield");
+		}
+	}
+
 	vm_offset_t msm_base = ml_io_map(EMMC_MSM_PA, EMMC_MMIO_SIZE);
 	if (msm_base == 0) {
 		printf("emmc: ml_io_map(0x%llx) failed\n", (unsigned long long)EMMC_MSM_PA);
@@ -475,14 +499,19 @@ hakios_emmc_init(void)
 	}
 	emmc_base = msm_base + EMMC_SDHCI_OFF;
 
+	uint32_t hc_mode = *(volatile uint32_t *)(msm_base + 0x78);
+	uint32_t pwrctl = *(volatile uint32_t *)(msm_base + 0xDC);
+	uint32_t vspec = rd32(0x10C);
 	uint16_t ver = (uint16_t)(rd32(0xFC) >> 16);
 	uint32_t caps = rd32(SDHCI_CAPABILITIES);
 	uint32_t pstate = rd32(SDHCI_PRESENT_STATE);
 	uint32_t hctl = rd32(SDHCI_HOST_CONTROL);
 	uint16_t clk = (uint16_t)(rd32(SDHCI_CLOCK_CONTROL) & 0xFFFFU);
 	uint8_t pwr = (uint8_t)((hctl >> 8) & 0xFFU);
-	printf("emmc: sdhci-msm at 0x%llx ver=0x%x caps=0x%x pstate=0x%x hctl=0x%x clk=0x%x pwr=0x%x\n",
-	    (unsigned long long)(EMMC_MSM_PA + EMMC_SDHCI_OFF), ver, caps, pstate, hctl, clk, pwr);
+	printf("emmc: sdhci-msm ver=0x%x pstate=0x%x hctl=0x%x clk=0x%x pwr=0x%x\n",
+	    ver, pstate, hctl, clk, pwr);
+	printf("emmc: gcc_apps=0x%x->0x%x hc_mode=0x%x pwrctl=0x%x vspec=0x%x caps=0x%x\n",
+	    gcc_before, gcc_after, hc_mode, pwrctl, vspec, caps);
 
 	uint8_t hdr[EMMC_SECTOR_SIZE];
 	lck_mtx_lock(&emmc_lock);
