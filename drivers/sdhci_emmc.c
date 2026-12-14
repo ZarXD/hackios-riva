@@ -106,33 +106,43 @@ wr32(uint32_t off, uint32_t v)
 	__builtin_arm_dsb(0xf);
 }
 
+static inline uint64_t
+emmc_deadline_us(uint64_t usec)
+{
+	uint64_t ticks = 0;
+	nanoseconds_to_absolutetime(usec * 1000ULL, &ticks);
+	return mach_absolute_time() + ticks;
+}
+
 static void
 emmc_reset_lines(void)
 {
 	uint32_t v = rd32(SDHCI_CLOCK_CONTROL);
 	wr32(SDHCI_CLOCK_CONTROL, v | (0x06U << 24)); /* SW_RESET CMD + DAT at byte 0x2F */
-	for (int i = 0; i < 10000; i++) {
+	uint64_t dl = emmc_deadline_us(50000);
+	while (mach_absolute_time() < dl) {
 		if (((rd32(SDHCI_CLOCK_CONTROL) >> 24) & 0x06U) == 0) {
 			break;
 		}
-		delay(1);
+		__asm__ volatile ("yield");
 	}
 }
 
 static int
 emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 {
-	uint32_t timeout;
+	uint64_t dl;
 	uint32_t istat;
 
-	/* Wait for CMD and DAT lines idle */
-	for (timeout = 50000; timeout > 0; timeout--) {
+	/* Wait for CMD and DAT lines idle (100 ms max) */
+	dl = emmc_deadline_us(100000);
+	while (mach_absolute_time() < dl) {
 		if ((rd32(SDHCI_PRESENT_STATE) & (SDHCI_STATE_CMD_INHIBIT | SDHCI_STATE_DAT_INHIBIT)) == 0) {
 			break;
 		}
-		delay(1);
+		__asm__ volatile ("yield");
 	}
-	if (timeout == 0) {
+	if ((rd32(SDHCI_PRESENT_STATE) & (SDHCI_STATE_CMD_INHIBIT | SDHCI_STATE_DAT_INHIBIT)) != 0) {
 		printf("emmc: busy timeout pstate=0x%x\n", rd32(SDHCI_PRESENT_STATE));
 		emmc_reset_lines();
 		return EBUSY;
@@ -154,8 +164,10 @@ emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 	uint32_t cmd = (17U << 8) | SDHCI_CMD_DATA | SDHCI_CMD_IDX_CHK | SDHCI_CMD_CRC_CHK | SDHCI_CMD_RESP_48;
 	wr32(SDHCI_TRANSFER_MODE, (cmd << 16) | SDHCI_TRNS_READ);
 
-	/* Wait for CMD_COMPLETE */
-	for (timeout = 50000; timeout > 0; timeout--) {
+	/* Wait for CMD_COMPLETE (100 ms max) */
+	dl = emmc_deadline_us(100000);
+	bool cmd_ok = false;
+	while (mach_absolute_time() < dl) {
 		istat = rd32(SDHCI_INT_STATUS);
 		if (istat & SDHCI_INT_ERROR) {
 			printf("emmc: CMD17 lba=%llu cmd istat=0x%x pstate=0x%x\n",
@@ -166,11 +178,12 @@ emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 		}
 		if (istat & SDHCI_INT_CMD_COMPLETE) {
 			wr32(SDHCI_INT_STATUS, SDHCI_INT_CMD_COMPLETE);
+			cmd_ok = true;
 			break;
 		}
-		delay(1);
+		__asm__ volatile ("yield");
 	}
-	if (timeout == 0) {
+	if (!cmd_ok) {
 		printf("emmc: CMD17 lba=%llu cmd timeout istat=0x%x pstate=0x%x\n",
 		    (unsigned long long)lba, rd32(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
 		emmc_reset_lines();
@@ -180,8 +193,10 @@ emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 		printf("emmc: CMD17 cmd_complete resp0=0x%x\n", rd32(SDHCI_RESPONSE0));
 	}
 
-	/* Wait for BUFFER_READ_READY */
-	for (timeout = 50000; timeout > 0; timeout--) {
+	/* Wait for BUFFER_READ_READY (100 ms max) */
+	dl = emmc_deadline_us(100000);
+	bool buf_ok = false;
+	while (mach_absolute_time() < dl) {
 		istat = rd32(SDHCI_INT_STATUS);
 		if (istat & SDHCI_INT_ERROR) {
 			printf("emmc: CMD17 lba=%llu data istat=0x%x pstate=0x%x\n",
@@ -192,11 +207,12 @@ emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 		}
 		if (istat & SDHCI_INT_BUF_RD_READY) {
 			wr32(SDHCI_INT_STATUS, SDHCI_INT_BUF_RD_READY);
+			buf_ok = true;
 			break;
 		}
-		delay(1);
+		__asm__ volatile ("yield");
 	}
-	if (timeout == 0) {
+	if (!buf_ok) {
 		printf("emmc: CMD17 lba=%llu buf timeout istat=0x%x pstate=0x%x\n",
 		    (unsigned long long)lba, rd32(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
 		emmc_reset_lines();
@@ -209,8 +225,9 @@ emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 		words[i] = rd32(SDHCI_BUFFER_DATA_PORT);
 	}
 
-	/* Wait for TRANSFER_COMPLETE */
-	for (timeout = 50000; timeout > 0; timeout--) {
+	/* Wait for TRANSFER_COMPLETE (100 ms max) */
+	dl = emmc_deadline_us(100000);
+	while (mach_absolute_time() < dl) {
 		istat = rd32(SDHCI_INT_STATUS);
 		if (istat & SDHCI_INT_XFER_COMPLETE) {
 			wr32(SDHCI_INT_STATUS, SDHCI_INT_XFER_COMPLETE);
@@ -221,7 +238,7 @@ emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 			emmc_reset_lines();
 			return EIO;
 		}
-		delay(1);
+		__asm__ volatile ("yield");
 	}
 	return 0;
 }
