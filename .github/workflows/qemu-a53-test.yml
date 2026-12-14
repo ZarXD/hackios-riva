@@ -20,12 +20,12 @@ jobs:
       - name: Checkout hackios-riva
         uses: actions/checkout@v4
 
-      - name: Install QEMU aarch64
+      - name: Install QEMU aarch64 and clang/lld
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q qemu-system-arm qemu-efi-aarch64 python3
+          sudo apt-get install -y -q qemu-system-arm clang lld llvm python3
 
-      - name: Download Stage 2.1 XNU artifacts
+      - name: Download Stage 2/3 XNU artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -33,11 +33,17 @@ jobs:
           gh run download "${{ inputs.run_id }}" -n riva-stage2-xnu -D artifacts
           ls -lh artifacts/
 
-      - name: Shallow-clone HakiOS upstream (for packing helper)
+      - name: Shallow-clone HakiOS upstream and build qemu-virt GICv2 loader.efi
         run: |
           git clone --depth 1 https://github.com/oosexgang/hakios-xnu-kernel.git upstream
+          cp -r board/riva upstream/arch/arm64/boot/dts/riva
+          python3 scripts/apply_riva_patches.py upstream
+          sed -i 's/gic-redist = <0x080a0000>/gic-redist = <0x08010000>/' upstream/arch/arm64/boot/dts/qemu-virt/soc.dtsi
+          cd upstream
+          arch/arm64/boot/build.sh
+          cp arch/arm64/boot/loader.efi ../artifacts/loader-qemu-gicv2.efi
 
-      - name: Pack QEMU OpenDuet image and boot on Cortex-A53 + GICv2 + 2GB RAM
+      - name: Boot Cortex-A53 + GICv2 + SMP (cpus=2) in QEMU
         run: |
           python3 - <<'PY'
           import sys
@@ -46,41 +52,25 @@ jobs:
           from Library import OcBootImageLib, OcDuetLib
 
           duet = Path('artifacts/OpenDuet.bin').read_bytes()
-          loader = Path('artifacts/loader.efi').read_bytes()
+          loader = Path('artifacts/loader-qemu-gicv2.efi').read_bytes()
           kernel = Path('artifacts/mach.development.bcm2837').read_bytes()
+          ramdisk = Path('artifacts/root.img').read_bytes()
           payload = OcBootImageLib.payload(
-              [('loader.efi', loader), ('kernel', kernel)],
-              cmdline='cpus=1 -v serial=3 debug=0x14e keepsyms=1',
+              [('loader.efi', loader), ('kernel', kernel), ('ramdisk', ramdisk)],
+              cmdline='rd=md0 cpus=2 return_secs=15 -v keepsyms=1',
           )
           blob = OcDuetLib.configure(duet, None, len(payload), uart=0x09000000, payload_base=0xF0000000) + payload
           Path('qemu-duet.bin').write_bytes(blob)
           print(f'Wrote qemu-duet.bin: {len(blob)} bytes')
           PY
 
-          echo "=== Test 1: Cortex-A53 + GICv2 with -d int (capture exact exception!) ==="
-          timeout 15 qemu-system-aarch64 \
+          echo "=== Booting in QEMU: -M virt,gic-version=2 -cpu cortex-a53 -smp 2 -m 4G ==="
+          timeout 35 qemu-system-aarch64 \
             -M virt,gic-version=2 \
             -cpu cortex-a53 \
+            -smp 2 \
             -m 4G \
             -kernel qemu-duet.bin \
             -display none \
-            -serial file:serial-a53.log \
-            -d int,cpu_reset \
-            -D qemu-int-a53.log \
+            -serial mon:stdio \
             -no-reboot || true
-          echo "--- serial-a53.log ---"
-          cat serial-a53.log || true
-          echo "--- qemu-int-a53.log (first 80 lines) ---"
-          head -n 80 qemu-int-a53.log || true
-
-          echo "=== Test 2: Cortex-A76 + GICv2 (verify our GICv2 driver!) ==="
-          timeout 25 qemu-system-aarch64 \
-            -M virt,gic-version=2 \
-            -cpu cortex-a76 \
-            -m 4G \
-            -kernel qemu-duet.bin \
-            -display none \
-            -serial file:serial-a76.log \
-            -no-reboot || true
-          echo "--- serial-a76.log (last 80 lines) ---"
-          tail -n 80 serial-a76.log || true
