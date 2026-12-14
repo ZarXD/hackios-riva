@@ -131,6 +131,134 @@ emmc_reset_lines(void)
 	}
 }
 
+static void
+emmc_set_clock(uint16_t div_val)
+{
+	/* Disable SD clock first, keep internal clock enabled */
+	uint32_t clk = rd32(SDHCI_CLOCK_CONTROL) & 0xFFFF0000U;
+	wr32(SDHCI_CLOCK_CONTROL, clk | 0x01U);
+	uint64_t dl = emmc_deadline_us(50000);
+	while (mach_absolute_time() < dl) {
+		if (rd32(SDHCI_CLOCK_CONTROL) & 0x02U) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+	/* SDHCI 3.0 10-bit divider: bits [7:0] -> [15:8], bits [9:8] -> [7:6] */
+	uint16_t reg = (uint16_t)(((div_val & 0xFFU) << 8) | (((div_val >> 8) & 0x03U) << 6) | 0x01U);
+	wr32(SDHCI_CLOCK_CONTROL, clk | reg);
+	dl = emmc_deadline_us(50000);
+	while (mach_absolute_time() < dl) {
+		if (rd32(SDHCI_CLOCK_CONTROL) & 0x02U) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+	wr32(SDHCI_CLOCK_CONTROL, clk | reg | 0x04U); /* SD_CLK_EN */
+}
+
+static int
+emmc_send_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *resp0)
+{
+	uint64_t dl = emmc_deadline_us(100000);
+	while (mach_absolute_time() < dl) {
+		if ((rd32(SDHCI_PRESENT_STATE) & SDHCI_STATE_CMD_INHIBIT) == 0) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+	wr32(SDHCI_INT_STATUS, 0xFFFFFFFFU);
+	wr32(SDHCI_INT_ENABLE, 0xFFFF0033U);
+	wr32(SDHCI_SIGNAL_ENABLE, 0x00000000U);
+	wr32(SDHCI_ARGUMENT, arg);
+	uint32_t cmd = ((idx & 0x3FU) << 8) | flags;
+	wr32(SDHCI_TRANSFER_MODE, cmd << 16);
+
+	dl = emmc_deadline_us(100000);
+	while (mach_absolute_time() < dl) {
+		uint32_t istat = rd32(SDHCI_INT_STATUS);
+		if (istat & SDHCI_INT_ERROR) {
+			wr32(SDHCI_INT_STATUS, istat);
+			emmc_reset_lines();
+			return EIO;
+		}
+		if (istat & SDHCI_INT_CMD_COMPLETE) {
+			wr32(SDHCI_INT_STATUS, SDHCI_INT_CMD_COMPLETE);
+			if (resp0 != NULL) {
+				*resp0 = rd32(SDHCI_RESPONSE0);
+			}
+			return 0;
+		}
+		__asm__ volatile ("yield");
+	}
+	emmc_reset_lines();
+	return ETIMEDOUT;
+}
+
+static int
+emmc_card_init(void)
+{
+	uint32_t resp = 0;
+
+	/* Drop to 1-bit bus width and safe ~400 kHz identification clock */
+	uint32_t hctl = rd32(SDHCI_HOST_CONTROL);
+	wr32(SDHCI_HOST_CONTROL, hctl & ~0x00000026U); /* clear 8-bit, 4-bit, HS */
+	emmc_set_clock(0x100); /* /512 -> ~390 kHz from 200 MHz */
+
+	/* CMD0: GO_IDLE_STATE (no response) */
+	if (emmc_send_cmd(0, 0, 0x00, NULL) != 0) {
+		printf("emmc: CMD0 failed\n");
+		return EIO;
+	}
+
+	/* CMD1: SEND_OP_COND (R3: 48-bit resp, no CRC/IDX check) until card ready (bit 31) */
+	uint64_t dl = emmc_deadline_us(1000000);
+	bool ready = false;
+	while (mach_absolute_time() < dl) {
+		if (emmc_send_cmd(1, 0x40FF8080U, SDHCI_CMD_RESP_48, &resp) == 0 && (resp & 0x80000000U)) {
+			ready = true;
+			break;
+		}
+		uint64_t w = emmc_deadline_us(2000);
+		while (mach_absolute_time() < w) {
+			__asm__ volatile ("yield");
+		}
+	}
+	if (!ready) {
+		printf("emmc: CMD1 timeout resp=0x%x\n", resp);
+		return ETIMEDOUT;
+	}
+
+	/* CMD2: ALL_SEND_CID (R2: 136-bit resp = 0x01 | CRC_CHK) */
+	if (emmc_send_cmd(2, 0, 0x09, &resp) != 0) {
+		printf("emmc: CMD2 failed\n");
+		return EIO;
+	}
+
+	/* CMD3: SET_RELATIVE_ADDR (RCA = 1, R1) */
+	if (emmc_send_cmd(3, 0x00010000U, SDHCI_CMD_RESP_48 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &resp) != 0) {
+		printf("emmc: CMD3 failed\n");
+		return EIO;
+	}
+
+	/* CMD7: SELECT_CARD (RCA = 1, R1b = 0x03 | CRC_CHK | IDX_CHK) -> TRAN state */
+	if (emmc_send_cmd(7, 0x00010000U, 0x03 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &resp) != 0) {
+		printf("emmc: CMD7 failed\n");
+		return EIO;
+	}
+
+	/* CMD16: SET_BLOCKLEN = 512 */
+	if (emmc_send_cmd(16, EMMC_SECTOR_SIZE, SDHCI_CMD_RESP_48 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &resp) != 0) {
+		printf("emmc: CMD16 failed\n");
+		return EIO;
+	}
+
+	/* Raise clock to safe data transfer rate (~25 MHz: /8 -> div=4) */
+	emmc_set_clock(4);
+	printf("emmc: card init OK (RCA=1, TRAN, 512B, 1-bit safe clock)\n");
+	return 0;
+}
+
 static int
 emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 {
@@ -569,9 +697,12 @@ hakios_emmc_init(void)
 	    gcc_before, gcc_after, hc_before, hc_after, pwrctl_before, pwrctl_after, vspec);
 	(void)caps;
 
-	uint8_t hdr[EMMC_SECTOR_SIZE];
 	lck_mtx_lock(&emmc_lock);
-	int err = emmc_read_sector_locked(1, hdr);
+	int err = emmc_card_init();
+	uint8_t hdr[EMMC_SECTOR_SIZE];
+	if (err == 0) {
+		err = emmc_read_sector_locked(1, hdr);
+	}
 	lck_mtx_unlock(&emmc_lock);
 	if (err != 0) {
 		printf("emmc: failed to read GPT header (LBA 1): err=%d\n", err);
