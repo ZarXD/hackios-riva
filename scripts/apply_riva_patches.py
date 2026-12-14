@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Apply Redmi 5A (riva / MSM8917 / Cortex-A53 / GICv2) patches to HakiOS upstream."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+
+def replace_once(path: Path, old: str, new: str, label: str) -> None:
+    text = path.read_text(encoding='utf-8')
+    count = text.count(old)
+    if count != 1:
+        raise RuntimeError(f'{path}: expected 1 match for {label}, found {count}')
+    path.write_text(text.replace(old, new, 1), encoding='utf-8')
+    print(f'Patched {path.name}: {label}')
+
+
+def patch_return_c(upstream: Path) -> None:
+    p = upstream / 'arch/arm64/boot/src/return.c'
+
+    replace_once(
+        p,
+        '''        /* GICv3 CPU interface: the kernel reprograms it for its own interrupts */
+        "  mrs x9, icc_pmr_el1\\n     str x9, [x10, #344]\\n"
+        "  mrs x9, icc_igrpen1_el1\\n str x9, [x10, #352]\\n"
+        "  mrs x9, icc_bpr1_el1\\n    str x9, [x10, #360]\\n"''',
+        '''        /* GICv3 CPU interface: only when CPU implements GICv3 sysregs (ID_AA64PFR0_EL1.GIC != 0) */
+        "  mrs x9, id_aa64pfr0_el1\\n"
+        "  ubfx x9, x9, #24, #4\\n"
+        "  cbz x9, 9f\\n"
+        "  mrs x9, icc_pmr_el1\\n     str x9, [x10, #344]\\n"
+        "  mrs x9, icc_igrpen1_el1\\n str x9, [x10, #352]\\n"
+        "  mrs x9, icc_bpr1_el1\\n    str x9, [x10, #360]\\n"
+        "9:\\n"''',
+        'guard GICv3 save',
+    )
+
+    replace_once(
+        p,
+        '''        "  .inst 0xd500409f\\n"          /* msr PAN, #0 */
+        "  .inst 0xd500407f\\n"          /* msr UAO, #0 */''',
+        '''        "  mrs x9, id_aa64mmfr1_el1\\n"
+        "  ubfx x9, x9, #20, #4\\n"
+        "  cbz x9, 7f\\n"
+        "  .inst 0xd500409f\\n"          /* msr PAN, #0 */
+        "7:\\n"
+        "  mrs x9, id_aa64mmfr2_el1\\n"
+        "  ubfx x9, x9, #4, #4\\n"
+        "  cbz x9, 8f\\n"
+        "  .inst 0xd500407f\\n"          /* msr UAO, #0 */
+        "8:\\n"''',
+        'guard PAN/UAO on ARMv8.0 Cortex-A53',
+    )
+
+    replace_once(
+        p,
+        '''        "  ldr x9, [x10, #344]\\n msr icc_pmr_el1, x9\\n"
+        "  ldr x9, [x10, #360]\\n msr icc_bpr1_el1, x9\\n"
+        "  ldr x9, [x10, #352]\\n msr icc_igrpen1_el1, x9\\n"''',
+        '''        "  mrs x9, id_aa64pfr0_el1\\n"
+        "  ubfx x9, x9, #24, #4\\n"
+        "  cbz x9, 9f\\n"
+        "  ldr x9, [x10, #344]\\n msr icc_pmr_el1, x9\\n"
+        "  ldr x9, [x10, #360]\\n msr icc_bpr1_el1, x9\\n"
+        "  ldr x9, [x10, #352]\\n msr icc_igrpen1_el1, x9\\n"
+        "9:\\n"''',
+        'guard GICv3 restore',
+    )
+
+
+def patch_gic_v3_irq_c(upstream: Path) -> None:
+    p = upstream / 'arch/arm64/kernel/gic_v3_irq.c'
+
+    replace_once(
+        p,
+        '''#define GICD_IROUTER(n)         (0x6000 + 8 * (n))''',
+        '''#define GICD_ITARGETSR(n)       (0x0800 + (n))
+#define GICD_SGIR               0x0f00
+#define GICD_IROUTER(n)         (0x6000 + 8 * (n))
+#define GICC_CTLR               0x0000
+#define GICC_PMR                0x0004
+#define GICC_BPR                0x0008
+#define GICC_IAR                0x000c
+#define GICC_EOIR               0x0010''',
+        'add GICv2 register definitions',
+    )
+
+    replace_once(
+        p,
+        '''static vm_offset_t gicd_base, gicr_base;''',
+        '''static vm_offset_t gicd_base, gicr_base;
+static bool gic_is_v2;''',
+        'add gic_is_v2 flag',
+    )
+
+    replace_once(
+        p,
+        '''static void
+gic_mask(uint32_t intid)
+{
+\tif (intid < 32) {
+\t\tgic_write32(gicr_cpu_base[cpu_number()] + GICR_ICENABLER0, 1u << intid);''',
+        '''static void
+gic_mask(uint32_t intid)
+{
+\tif (intid < 32) {
+\t\tif (gic_is_v2) {
+\t\t\tgic_write32(gicd_base + GICD_ICENABLER(0), 1u << intid);
+\t\t} else {
+\t\t\tgic_write32(gicr_cpu_base[cpu_number()] + GICR_ICENABLER0, 1u << intid);
+\t\t}''',
+        'gic_mask GICv2 support',
+    )
+
+    replace_once(
+        p,
+        '''static void
+gic_send_sgi(uint32_t phys_id, uint32_t sgi)
+{
+\tuint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff, aff2 = (phys_id >> 16) & 0xff;
+
+\t/* (Aff2 in [39:32]: cluster affinity level 2) */
+\t/* (an Aff0 of 16 or more: its range of sixteen in RS, else the signal goes to another core, or to none) */
+\t__builtin_arm_wsr64("ICC_SGI1R_EL1", ((aff0 >> 4) << 44) | ((uint64_t)sgi << 24) | (aff2 << 32) | (aff1 << 16) |
+\t    (1ULL << (aff0 & 15)));
+\t__builtin_arm_isb(ISB_SY);
+}''',
+        '''static void
+gic_send_sgi(uint32_t phys_id, uint32_t sgi)
+{
+\tif (gic_is_v2) {
+\t\tuint32_t target = 1u << (phys_id & 7);
+\t\tgic_write32(gicd_base + GICD_SGIR, (target << 16) | (sgi & 0xf));
+\t\t__builtin_arm_dsb(DSB_SY);
+\t\treturn;
+\t}
+\tuint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff, aff2 = (phys_id >> 16) & 0xff;
+
+\t/* (Aff2 in [39:32]: cluster affinity level 2) */
+\t/* (an Aff0 of 16 or more: its range of sixteen in RS, else the signal goes to another core, or to none) */
+\t__builtin_arm_wsr64("ICC_SGI1R_EL1", ((aff0 >> 4) << 44) | ((uint64_t)sgi << 24) | (aff2 << 32) | (aff1 << 16) |
+\t    (1ULL << (aff0 & 15)));
+\t__builtin_arm_isb(ISB_SY);
+}''',
+        'gic_send_sgi GICv2 support',
+    )
+
+    replace_once(
+        p,
+        '''static void
+gic_distributor_settle(void)
+{
+\twhile (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
+\t\t/* wait for the change to take effect */
+\t}
+}''',
+        '''static void
+gic_distributor_settle(void)
+{
+\tif (gic_is_v2) {
+\t\t__builtin_arm_dsb(DSB_SY);
+\t\treturn;
+\t}
+\twhile (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
+\t\t/* wait for the change to take effect */
+\t}
+}''',
+        'gic_distributor_settle GICv2 support',
+    )
+
+    replace_once(
+        p,
+        '''\tgic_write32(gicd_base + GICD_IGROUPR(intid / 32), gic_read32(gicd_base + GICD_IGROUPR(intid / 32)) | 1u << (intid % 32));
+\tgic_write32(gicd_base + GICD_IGRPMODR(intid / 32), gic_read32(gicd_base + GICD_IGRPMODR(intid / 32)) & ~(1u << (intid % 32)));
+\t*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = GIC_PRIORITY_DEFAULT;
+\tconfig = gic_read32(gicd_base + GICD_ICFGR(intid / 16)) & ~(3u << (intid % 16 * 2));
+\tgic_write32(gicd_base + GICD_ICFGR(intid / 16), config | (edge ? 2u : 0u) << (intid % 16 * 2));
+\t/* GICD_IROUTER: Aff3 in [39:32], Aff2.Aff1.Aff0 in [23:0]; bit 31 (any processor) clear */
+\t*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);''',
+        '''\tif (!gic_is_v2) {
+\t\tgic_write32(gicd_base + GICD_IGROUPR(intid / 32), gic_read32(gicd_base + GICD_IGROUPR(intid / 32)) | 1u << (intid % 32));
+\t\tgic_write32(gicd_base + GICD_IGRPMODR(intid / 32), gic_read32(gicd_base + GICD_IGRPMODR(intid / 32)) & ~(1u << (intid % 32)));
+\t}
+\t*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = GIC_PRIORITY_DEFAULT;
+\tconfig = gic_read32(gicd_base + GICD_ICFGR(intid / 16)) & ~(3u << (intid % 16 * 2));
+\tgic_write32(gicd_base + GICD_ICFGR(intid / 16), config | (edge ? 2u : 0u) << (intid % 16 * 2));
+\tif (gic_is_v2) {
+\t\t*(volatile uint8_t *)(gicd_base + GICD_ITARGETSR(intid)) = (uint8_t)(1u << (mpidr & 7));
+\t} else {
+\t\t/* GICD_IROUTER: Aff3 in [39:32], Aff2.Aff1.Aff0 in [23:0]; bit 31 (any processor) clear */
+\t\t*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);
+\t}''',
+        'gic_v3_spi_attach GICv2 support',
+    )
+
+    replace_once(
+        p,
+        '''\tfor (;;) {
+\t\tuint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
+\t\tuint32_t intid = (uint32_t)(iar & 0xffffff);''',
+        '''\tfor (;;) {
+\t\tuint64_t iar = gic_is_v2 ? (uint64_t)gic_read32(gicr_base + GICC_IAR) : __builtin_arm_rsr64("ICC_IAR1_EL1");
+\t\tuint32_t intid = gic_is_v2 ? (uint32_t)(iar & 0x3ff) : (uint32_t)(iar & 0xffffff);''',
+        'gic_irq_handler IAR GICv2 support',
+    )
+
+    replace_once(
+        p,
+        '''\t\t__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
+\t\t__builtin_arm_isb(ISB_SY);''',
+        '''\t\tif (gic_is_v2) {
+\t\t\tgic_write32(gicr_base + GICC_EOIR, (uint32_t)iar);
+\t\t\t__builtin_arm_dsb(DSB_SY);
+\t\t} else {
+\t\t\t__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
+\t\t\t__builtin_arm_isb(ISB_SY);
+\t\t}''',
+        'gic_irq_handler EOIR GICv2 support',
+    )
+
+    replace_once(
+        p,
+        '''\tif (gic_active_iar[cpu] != 0) {
+\t\t__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
+\t\t__builtin_arm_isb(ISB_SY);
+\t\tgic_active_iar[cpu] = 0;
+\t}
+}''',
+        '''\tif (gic_active_iar[cpu] != 0) {
+\t\tif (gic_is_v2) {
+\t\t\tgic_write32(gicr_base + GICC_EOIR, (uint32_t)(gic_active_iar[cpu] & ~GIC_IAR_TAKEN));
+\t\t\t__builtin_arm_dsb(DSB_SY);
+\t\t} else {
+\t\t\t__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
+\t\t\t__builtin_arm_isb(ISB_SY);
+\t\t}
+\t\tgic_active_iar[cpu] = 0;
+\t}
+}''',
+        'gic_v3_irq_quiesce GICv2 support',
+    )
+
+    replace_once(
+        p,
+        '''\tif (gic_active_iar[cpu] != 0) {
+\t\t__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
+\t\t__builtin_arm_isb(ISB_SY);
+\t\tgic_active_iar[cpu] = 0;
+\t}
+\tgicr = gicr_cpu_base[cpu];
+\tif (gicr != 0) {
+\t\tgic_write32(gicr + GICR_ICENABLER0, 0xffffffffu);
+\t\tgic_write32(gicr + GICR_ICPENDR0, 0xffffffffu);
+\t\tgic_write32(gicr + GICR_ICACTIVER0, 0xffffffffu);
+\t}
+\t__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
+\t__builtin_arm_isb(ISB_SY);''',
+        '''\tif (gic_active_iar[cpu] != 0) {
+\t\tif (gic_is_v2) {
+\t\t\tgic_write32(gicr_base + GICC_EOIR, (uint32_t)(gic_active_iar[cpu] & ~GIC_IAR_TAKEN));
+\t\t} else {
+\t\t\t__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
+\t\t}
+\t\t__builtin_arm_isb(ISB_SY);
+\t\tgic_active_iar[cpu] = 0;
+\t}
+\tif (gic_is_v2) {
+\t\tgic_write32(gicd_base + GICD_ICENABLER(0), 0xffffffffu);
+\t\tgic_write32(gicd_base + GICD_ICPENDR(0), 0xffffffffu);
+\t\tgic_write32(gicd_base + GICD_ICACTIVER(0), 0xffffffffu);
+\t\tgic_write32(gicr_base + GICC_CTLR, 0);
+\t\t__builtin_arm_dsb(DSB_SY);
+\t} else {
+\t\tgicr = gicr_cpu_base[cpu];
+\t\tif (gicr != 0) {
+\t\t\tgic_write32(gicr + GICR_ICENABLER0, 0xffffffffu);
+\t\t\tgic_write32(gicr + GICR_ICPENDR0, 0xffffffffu);
+\t\t\tgic_write32(gicr + GICR_ICACTIVER0, 0xffffffffu);
+\t\t}
+\t\t__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
+\t\t__builtin_arm_isb(ISB_SY);
+\t}''',
+        'gic_v3_irq_cpu_shutdown GICv2 support',
+    )
+
+    replace_once(
+        p,
+        '''void
+gic_v3_irq_sleep_enter(void)
+{
+\tvm_offset_t gicr = gicr_cpu_base[cpu_number()];
+
+\tif (gicr != 0) {
+\t\t*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_SLEEP_TIMER;
+\t}
+\t__builtin_arm_dsb(DSB_SY);
+\t__builtin_arm_wsr64("ICC_PMR_EL1", GIC_PRIORITY_SLEEP_MASK);
+\t__builtin_arm_isb(ISB_SY);
+}
+
+void
+gic_v3_irq_sleep_exit(void)
+{
+\tvm_offset_t gicr = gicr_cpu_base[cpu_number()];
+
+\tif (gicr != 0) {
+\t\t*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+\t}
+\t__builtin_arm_dsb(DSB_SY);
+\t__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
+\t__builtin_arm_isb(ISB_SY);
+}''',
+        '''void
+gic_v3_irq_sleep_enter(void)
+{
+\tif (gic_is_v2) {
+\t\t*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_SLEEP_TIMER;
+\t\t__builtin_arm_dsb(DSB_SY);
+\t\tgic_write32(gicr_base + GICC_PMR, GIC_PRIORITY_SLEEP_MASK);
+\t\t__builtin_arm_dsb(DSB_SY);
+\t\treturn;
+\t}
+\tvm_offset_t gicr = gicr_cpu_base[cpu_number()];
+
+\tif (gicr != 0) {
+\t\t*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_SLEEP_TIMER;
+\t}
+\t__builtin_arm_dsb(DSB_SY);
+\t__builtin_arm_wsr64("ICC_PMR_EL1", GIC_PRIORITY_SLEEP_MASK);
+\t__builtin_arm_isb(ISB_SY);
+}
+
+void
+gic_v3_irq_sleep_exit(void)
+{
+\tif (gic_is_v2) {
+\t\t*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+\t\t__builtin_arm_dsb(DSB_SY);
+\t\tgic_write32(gicr_base + GICC_PMR, 0xff);
+\t\t__builtin_arm_dsb(DSB_SY);
+\t\treturn;
+\t}
+\tvm_offset_t gicr = gicr_cpu_base[cpu_number()];
+
+\tif (gicr != 0) {
+\t\t*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+\t}
+\t__builtin_arm_dsb(DSB_SY);
+\t__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
+\t__builtin_arm_isb(ISB_SY);
+}''',
+        'gic_v3_irq_sleep GICv2 support',
+    )
+
+    replace_once(
+        p,
+        '''\t/* System-register CPU interface */
+\t__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);''',
+        '''\tgic_is_v2 = (((__builtin_arm_rsr64("ID_AA64PFR0_EL1") >> 24) & 0xf) == 0);
+\tif (gic_is_v2) {
+\t\tif (ml_get_cpu_count() > 1) {
+\t\t\tuint32_t sgis = (1u << GIC_SGI_SIGNAL) | (1u << GIC_SGI_STOP);
+\t\t\tgic_write32(gicd_base + GICD_ICACTIVER(0), sgis);
+\t\t\tgic_write32(gicd_base + GICD_ICPENDR(0), sgis);
+\t\t\t*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_SGI_SIGNAL)) = GIC_PRIORITY_DEFAULT;
+\t\t\t*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_SGI_STOP)) = GIC_PRIORITY_DEFAULT;
+\t\t\tmine |= sgis;
+\t\t}
+\t\tgic_write32(gicd_base + GICD_ICACTIVER(0), 1u << GIC_INTID_VTIMER);
+\t\tgic_write32(gicd_base + GICD_ICPENDR(0), 1u << GIC_INTID_VTIMER);
+\t\t*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+\t\tgic_write32(gicd_base + GICD_ISENABLER(0), mine);
+\t\tgic_write32(gicd_base + GICD_CTLR, gic_read32(gicd_base + GICD_CTLR) | 1u);
+\t\tgic_write32(gicr_base + GICC_PMR, 0xff);
+\t\tgic_write32(gicr_base + GICC_BPR, 0);
+\t\tgic_write32(gicr_base + GICC_CTLR, 1u);
+\t\t__builtin_arm_dsb(DSB_SY);
+\t\t__builtin_arm_isb(ISB_SY);
+\t\tgic_cpu_up[cpu] = true;
+\t\tml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
+\t\tkprintf("gic: v2, distributor %p, cpu %d's gicc %p, virtual timer on PPI %d\\n",
+\t\t    (void *)gicd_base, cpu, (void *)gicr_base, GIC_INTID_VTIMER);
+\t\treturn;
+\t}
+
+\t/* System-register CPU interface */
+\t__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);''',
+        'gic_v3_irq_cpu_init GICv2 path',
+    )
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(f'Usage: {sys.argv[0]} <path-to-hakios-upstream>', file=sys.stderr)
+        return 2
+    upstream = Path(sys.argv[1]).resolve()
+    patch_return_c(upstream)
+    patch_gic_v3_irq_c(upstream)
+    print('All riva GICv2/Cortex-A53 patches applied cleanly.')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

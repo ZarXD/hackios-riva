@@ -1,0 +1,80 @@
+name: Stage 2 - Build Real XNU Kernel for Redmi 5A (riva)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'board/riva/**'
+      - 'scripts/apply_riva_patches.py'
+      - 'scripts/pack_riva_stage2.py'
+      - '.github/workflows/stage2-xnu.yml'
+  workflow_dispatch:
+
+jobs:
+  build-xnu-riva:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout hackios-riva
+        uses: actions/checkout@v4
+
+      - name: Install Homebrew dependencies (gawk, llvm, lld, python@3.12, xz)
+        run: |
+          brew install gawk llvm lld python@3.12 xz
+          echo "$(brew --prefix python@3.12)/libexec/bin" >> $GITHUB_PATH
+          echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
+          echo "$(brew --prefix lld)/bin" >> $GITHUB_PATH
+
+      - name: Verify Xcode and iPhoneOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          python3 --version
+
+      - name: Shallow-clone HakiOS upstream
+        run: |
+          git clone --depth 1 https://github.com/oosexgang/hakios-xnu-kernel.git upstream
+
+      - name: Inject riva board package and apply GICv2/Cortex-A53 patches
+        run: |
+          cp -r board/riva upstream/arch/arm64/boot/dts/riva
+          python3 scripts/apply_riva_patches.py upstream
+          cd upstream
+          python3 tools/boards.py check
+          python3 tools/boards.py doctor riva || true
+
+      - name: Build HakiOS loader.efi (with riva board + GICv2 guard)
+        run: |
+          cd upstream
+          LOADER_CC="$(brew --prefix llvm)/bin/clang" \
+          LOADER_LINK="$(brew --prefix lld)/bin/lld-link" \
+          arch/arm64/boot/build.sh
+          mkdir -p ../dist
+          cp arch/arm64/boot/loader.efi ../dist/loader.efi
+          ls -lh ../dist/loader.efi
+
+      - name: Build Apple XNU kernel (mach.development.bcm2837 with riva + GICv2)
+        run: |
+          cd upstream
+          kernel/build.sh
+          KERNEL_BIN=$(ls -1 ../xnu-*/BUILD/obj/mach.development.bcm2837 | head -n 1)
+          echo "Built kernel: $KERNEL_BIN"
+          ls -lh "$KERNEL_BIN"
+          cp "$KERNEL_BIN" ../dist/mach.development.bcm2837
+
+      - name: Pack riva-xnu-stage2.img (OpenDuet + loader.efi + XNU)
+        run: |
+          python3 scripts/pack_riva_stage2.py \
+            --hakios upstream \
+            --dtb hardware/riva.dtb \
+            --loader dist/loader.efi \
+            --kernel dist/mach.development.bcm2837 \
+            --out dist
+          cd upstream/boot/opencore
+          python3 -m Platform.OpenCore info ../../../dist/riva-xnu-stage2.img
+
+      - name: Upload Stage 2 XNU artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: riva-stage2-xnu
+          path: dist/

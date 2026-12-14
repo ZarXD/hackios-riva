@@ -1,0 +1,43 @@
+/dts-v1/;
+
+// Qualcomm MSM8917 (Snapdragon 425, ARM64 Cortex-A53, GICv2).
+/ {
+	name = "msm8917";
+	description = "msm8917";
+
+	clocks {
+		gcc = <0x01800000>;
+	};
+
+	display {
+		dsi0 = <0x01a94000>;
+	};
+
+	pins {
+		tlmm = <0x01000000>;
+	};
+
+	spmi {
+		core = <0x0200f000>;
+		cnfg = <0x0200a000>;
+		observer = <0x02c00000>;
+		ee = <0>;
+		channels = <0x02400000>;
+	};
+
+	thermal {
+		tsens = <0x004a9000>;
+	};
+
+	// Note: MSM8917 uses GICv2 (qcom,msm-qgic2): GICD at 0x0b000000, GICC at 0x0b002000.
+	// Our GICv2 patch in gic_v3_irq.c treats gic-redist as GICC base when ID_AA64PFR0_EL1.GIC == 0.
+	platform {
+		io-base = <0x00400000>;
+		io-size = <0x10000000>;
+		psci = "smc";
+		gic-dist = <0x0b000000>;
+		gic-redist = <0x0b002000>;
+		cores = <4>;
+		core-shift = <0>;
+	};
+};

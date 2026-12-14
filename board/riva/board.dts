@@ -1,0 +1,19 @@
+/dts-v1/;
+
+// Xiaomi Redmi 5A (riva, Qualcomm MSM8917 / Snapdragon 425, 2GB RAM).
+/ {
+	name = "riva";
+	description = "Xiaomi Redmi 5A";
+	soc = "msm8917";
+
+	features = <>;
+
+	// Panel: qcom,mdss_dsi_ili9881c_ebbg_c3b_720p_video (720x1280 @60Hz)
+	backlight {
+		type = "soft";
+	};
+
+	loader {
+		fb-base = <0x90000000>;
+	};
+};
