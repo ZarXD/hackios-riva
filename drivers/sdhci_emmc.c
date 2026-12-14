@@ -181,12 +181,55 @@ emmc_send_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *resp0)
 }
 
 static int
-emmc_card_wake(void)
+emmc_card_wake(vm_offset_t gcc_base)
 {
 	uint32_t resp = 0;
 
-	/* LK leaves eMMC initialized (8-bit HS200, RCA=2 usually) but put to SLEEP/STBY in target_uninit().
-	 * Keep LK's valid GCC clock (clk=0x7) and vspec tuning intact; just wake via CMD5 + select via CMD7. */
+	/* Switch GCC_SDCC1_APPS_RCGR to clean 19.2 MHz XO bypass (MODE=0, SRC_SEL=0, SRC_DIV=1):
+	 * 100% stable without M/N counter and needs NO HS200/HS400 DLL tuning! */
+	if (gcc_base != 0) {
+		volatile uint32_t *cmd_rcgr = (volatile uint32_t *)(gcc_base + EMMC_GCC_CMD_RCGR_OFF);
+		volatile uint32_t *cfg_rcgr = (volatile uint32_t *)(gcc_base + EMMC_GCC_CFG_RCGR_OFF);
+		volatile uint32_t *reg_m    = (volatile uint32_t *)(gcc_base + EMMC_GCC_M_OFF);
+		volatile uint32_t *reg_n    = (volatile uint32_t *)(gcc_base + EMMC_GCC_N_OFF);
+		volatile uint32_t *reg_d    = (volatile uint32_t *)(gcc_base + EMMC_GCC_D_OFF);
+		*reg_m = 0U;
+		*reg_n = 0U;
+		*reg_d = 0U;
+		*cfg_rcgr = 0x00000001U; /* XO 19.2 MHz bypass */
+		__builtin_arm_dsb(0xf);
+		*cmd_rcgr = (*cmd_rcgr) | 1U;
+		__builtin_arm_dsb(0xf);
+		uint64_t dl = emmc_deadline_us(50000);
+		while (mach_absolute_time() < dl) {
+			if (((*cmd_rcgr) & 1U) == 0) {
+				break;
+			}
+			__asm__ volatile ("yield");
+		}
+	}
+
+	/* Clear HS200/HS400 DLL bits [4:0], set CORE_HC_MCLK_SEL_DFLT (2 << 8), keep 1.8V IO_PAD (1 << 16) */
+	uint32_t vspec = rd32(0x10C);
+	wr32(0x10C, (vspec & ~0x0000031FU) | (2U << 8) | (1U << 16));
+	wr32(0x3C, rd32(0x3C) & ~0x00070000U); /* UHS_MODE_SEL = 0 (non-HS200/HS400) */
+	wr32(SDHCI_HOST_CONTROL, (rd32(SDHCI_HOST_CONTROL) & ~0x00000004U)); /* clear HS bit, keep 8-bit & PWR=0x0B */
+
+	/* Ensure SDHCI internal + SD clock enabled */
+	uint32_t clk_reg = rd32(SDHCI_CLOCK_CONTROL) & 0xFFFF0000U;
+	wr32(SDHCI_CLOCK_CONTROL, clk_reg | 0x01U);
+	uint64_t cdl = emmc_deadline_us(50000);
+	while (mach_absolute_time() < cdl) {
+		if (rd32(SDHCI_CLOCK_CONTROL) & 0x02U) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+	wr32(SDHCI_CLOCK_CONTROL, rd32(SDHCI_CLOCK_CONTROL) | 0x04U);
+	printf("emmc: 19.2MHz clk=0x%x vspec=0x%x hctl=0x%x\n",
+	    rd32(SDHCI_CLOCK_CONTROL) & 0xFFFFU, rd32(0x10C), rd32(SDHCI_HOST_CONTROL));
+
+	/* Wake eMMC from LK's mmc_put_card_to_sleep() via CMD5 AWAKE + CMD7 SELECT */
 	for (uint32_t rca = 2; rca >= 1; rca--) {
 		uint32_t arg = rca << 16;
 		int e5 = emmc_send_cmd(5, arg, 0x03 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &resp);
@@ -643,7 +686,7 @@ hakios_emmc_init(void)
 	(void)caps;
 
 	lck_mtx_lock(&emmc_lock);
-	int err = emmc_card_wake();
+	int err = emmc_card_wake(gcc_base);
 	uint8_t hdr[EMMC_SECTOR_SIZE];
 	if (err == 0) {
 		err = emmc_read_sector_locked(1, hdr);
