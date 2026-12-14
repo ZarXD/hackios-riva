@@ -472,6 +472,12 @@ def patch_armv80_cortex_a53(upstream: Path) -> None:
         'preserve cluster MPIDR prefix (0x100..0x103) for MSM8917 4-core SMP',
     )
     replace_once(
+        upstream / 'arch/arm64/kernel/psci_smp.c',
+        '\t\tdelay_for_interval(1, NSEC_PER_MSEC);',
+        '\t\t__asm__ volatile ("yield");',
+        'use non-blocking yield spin in psci_smp_start_cpu so 5s deadline always fires',
+    )
+    replace_once(
         upstream / 'tools/qemu-root.sh',
         'IPHONEOS_DEPLOYMENT_TARGET=16.5 "$L/clang" -target arm64-apple-darwin -O2 -ffreestanding -fno-builtin \\',
         'IPHONEOS_DEPLOYMENT_TARGET=16.5 "$L/clang" -target arm64-apple-darwin -mcpu=cortex-a53 -mno-outline-atomics -Xclang -target-feature -Xclang -lse -O2 -ffreestanding -fno-builtin \\',
