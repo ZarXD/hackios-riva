@@ -180,56 +180,48 @@ emmc_send_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *resp0)
 	return ETIMEDOUT;
 }
 
-static int
-emmc_card_wake(vm_offset_t gcc_base)
+static void
+emmc_pwrctl_ack(vm_offset_t msm_base)
 {
-	uint32_t resp = 0;
+	volatile uint32_t *stat = (volatile uint32_t *)(msm_base + 0xDC);
+	volatile uint32_t *clr  = (volatile uint32_t *)(msm_base + 0xE4);
+	volatile uint32_t *ctl  = (volatile uint32_t *)(msm_base + 0xE8);
 
-	/* Switch GCC_SDCC1_APPS_RCGR to clean 19.2 MHz XO bypass (MODE=0, SRC_SEL=0, SRC_DIV=1):
-	 * 100% stable without M/N counter and needs NO HS200/HS400 DLL tuning! */
-	if (gcc_base != 0) {
-		volatile uint32_t *cmd_rcgr = (volatile uint32_t *)(gcc_base + EMMC_GCC_CMD_RCGR_OFF);
-		volatile uint32_t *cfg_rcgr = (volatile uint32_t *)(gcc_base + EMMC_GCC_CFG_RCGR_OFF);
-		volatile uint32_t *reg_m    = (volatile uint32_t *)(gcc_base + EMMC_GCC_M_OFF);
-		volatile uint32_t *reg_n    = (volatile uint32_t *)(gcc_base + EMMC_GCC_N_OFF);
-		volatile uint32_t *reg_d    = (volatile uint32_t *)(gcc_base + EMMC_GCC_D_OFF);
-		*reg_m = 0U;
-		*reg_n = 0U;
-		*reg_d = 0U;
-		*cfg_rcgr = 0x00000001U; /* XO 19.2 MHz bypass */
+	uint64_t dl = emmc_deadline_us(100000);
+	while (mach_absolute_time() < dl) {
+		uint32_t pending = (*stat) & 0x0FU;
+		if (pending == 0) {
+			return;
+		}
+		uint32_t ack = 0;
+		if (pending & 0x03U) { /* BUS_OFF | BUS_ON */
+			ack |= 0x01U;  /* BUS_SUCCESS */
+		}
+		if (pending & 0x0CU) { /* IO_LOW | IO_HIGH */
+			ack |= 0x04U;  /* IO_SUCCESS */
+		}
+		if (pending & 0x02U) { /* BUS_ON */
+			wr32(0x10C, rd32(0x10C) | 0x00018000U); /* IO_PAD_PWR_SWITCH_EN | IO_PAD_PWR_SWITCH */
+		}
+		*clr = pending;
 		__builtin_arm_dsb(0xf);
-		*cmd_rcgr = (*cmd_rcgr) | 1U;
+		*ctl = ack;
 		__builtin_arm_dsb(0xf);
-		uint64_t dl = emmc_deadline_us(50000);
-		while (mach_absolute_time() < dl) {
-			if (((*cmd_rcgr) & 1U) == 0) {
-				break;
-			}
+		uint64_t w = emmc_deadline_us(100);
+		while (mach_absolute_time() < w) {
 			__asm__ volatile ("yield");
 		}
 	}
+}
 
-	/* Clear HS200/HS400 DLL bits [4:0], set CORE_HC_MCLK_SEL_DFLT (2 << 8), keep 1.8V IO_PAD (1 << 16) */
-	uint32_t vspec = rd32(0x10C);
-	wr32(0x10C, (vspec & ~0x0000031FU) | (2U << 8) | (1U << 16));
-	wr32(0x3C, rd32(0x3C) & ~0x00070000U); /* UHS_MODE_SEL = 0 (non-HS200/HS400) */
-	wr32(SDHCI_HOST_CONTROL, (rd32(SDHCI_HOST_CONTROL) & ~0x00000004U)); /* clear HS bit, keep 8-bit & PWR=0x0B */
+static int
+emmc_card_wake(vm_offset_t gcc_base, vm_offset_t msm_base)
+{
+	uint32_t resp = 0;
+	(void)msm_base;
 
-	/* Ensure SDHCI internal + SD clock enabled */
-	uint32_t clk_reg = rd32(SDHCI_CLOCK_CONTROL) & 0xFFFF0000U;
-	wr32(SDHCI_CLOCK_CONTROL, clk_reg | 0x01U);
-	uint64_t cdl = emmc_deadline_us(50000);
-	while (mach_absolute_time() < cdl) {
-		if (rd32(SDHCI_CLOCK_CONTROL) & 0x02U) {
-			break;
-		}
-		__asm__ volatile ("yield");
-	}
-	wr32(SDHCI_CLOCK_CONTROL, rd32(SDHCI_CLOCK_CONTROL) | 0x04U);
-	printf("emmc: 19.2MHz clk=0x%x vspec=0x%x hctl=0x%x\n",
-	    rd32(SDHCI_CLOCK_CONTROL) & 0xFFFFU, rd32(0x10C), rd32(SDHCI_HOST_CONTROL));
-
-	/* Wake eMMC from LK's mmc_put_card_to_sleep() via CMD5 AWAKE + CMD7 SELECT */
+	/* 1. Wake eMMC from LK's mmc_put_card_to_sleep() via CMD5 AWAKE + CMD7 SELECT (RCA=2 default in LK) */
+	uint32_t active_rca = 0;
 	for (uint32_t rca = 2; rca >= 1; rca--) {
 		uint32_t arg = rca << 16;
 		int e5 = emmc_send_cmd(5, arg, 0x03 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &resp);
@@ -241,10 +233,48 @@ emmc_card_wake(vm_offset_t gcc_base)
 		printf("emmc: wake rca=%u cmd5=%d(0x%x) cmd7=%d(0x%x) cmd13=%d(st=0x%x)\n",
 		    rca, e5, i5, e7, i7, e13, st);
 		if (e13 == 0) {
-			return 0;
+			active_rca = rca;
+			break;
 		}
 	}
-	return EIO;
+	if (active_rca == 0) {
+		return EIO;
+	}
+
+	/* 2. Drop GCC_SDCC1_APPS_CFG_RCGR to same PLL /16 (0x1f) for tuning-free HS SDR */
+	if (gcc_base != 0) {
+		volatile uint32_t *cmd_rcgr = (volatile uint32_t *)(gcc_base + EMMC_GCC_CMD_RCGR_OFF);
+		volatile uint32_t *cfg_rcgr = (volatile uint32_t *)(gcc_base + EMMC_GCC_CFG_RCGR_OFF);
+		uint32_t old_cfg = *cfg_rcgr;
+		uint32_t new_cfg = (old_cfg & ~0x1FU) | 0x1FU;
+		if (old_cfg != new_cfg) {
+			*cfg_rcgr = new_cfg;
+			__builtin_arm_dsb(0xf);
+			*cmd_rcgr = (*cmd_rcgr) | 1U;
+			__builtin_arm_dsb(0xf);
+			uint64_t dl = emmc_deadline_us(50000);
+			while (mach_absolute_time() < dl) {
+				if (((*cmd_rcgr) & 1U) == 0) {
+					break;
+				}
+				__asm__ volatile ("yield");
+			}
+			printf("emmc: GCC CFG_RCGR 0x%x -> 0x%x (same PLL /16)\n", old_cfg, *cfg_rcgr);
+		}
+	}
+
+	/* 3. Switch card from HS200/HS400 to 8-bit High-Speed SDR (CMD6 HS_TIMING=1, BUS_WIDTH=2) */
+	(void)emmc_send_cmd(6, 0x03B90100U, 0x03 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &resp);
+	emmc_reset_lines();
+	wr32(0x3C, rd32(0x3C) & ~0x00070000U); /* UHS_MODE_SEL = 0 */
+	wr32(SDHCI_HOST_CONTROL, (rd32(SDHCI_HOST_CONTROL) & 0xFFFFFF00U) | 0x20U); /* 8-bit SDR, no DMA */
+	uint32_t r1 = 0;
+	(void)emmc_send_cmd(13, active_rca << 16, SDHCI_CMD_RESP_48 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &r1);
+	(void)emmc_send_cmd(6, 0x03B70200U, 0x03 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &resp);
+	emmc_reset_lines();
+	(void)emmc_send_cmd(13, active_rca << 16, SDHCI_CMD_RESP_48 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &r1);
+	printf("emmc: switched card to 8-bit HS SDR (R1 0x%x)\n", r1);
+	return 0;
 }
 
 static int
@@ -615,78 +645,85 @@ hakios_emmc_init(void)
 	}
 	emmc_base = msm_base + EMMC_SDHCI_OFF;
 
-	volatile uint32_t *msm_hc_mode = (volatile uint32_t *)(msm_base + 0x78);
+	volatile uint32_t *msm_hc_mode     = (volatile uint32_t *)(msm_base + 0x78);
+	volatile uint32_t *msm_pwrctl_mask = (volatile uint32_t *)(msm_base + 0xE0);
 	volatile uint32_t *msm_pwrctl_stat = (volatile uint32_t *)(msm_base + 0xDC);
-	volatile uint32_t *msm_pwrctl_clr = (volatile uint32_t *)(msm_base + 0xE4);
-	volatile uint32_t *msm_pwrctl_ctl = (volatile uint32_t *)(msm_base + 0xE8);
 
-	uint32_t hc_before = *msm_hc_mode;
-	uint32_t pwrctl_before = *msm_pwrctl_stat;
+	/* Proven MSM8917/riva takeover sequence (from ZarXD/ios-riva 0142):
+	 * 1. Mask power IRQ while polled, set CORE_VENDOR_SPEC_BOARD_VAL (0x18a9c) BEFORE HC mode. */
+	*msm_pwrctl_mask = 0U;
 	__builtin_arm_dsb(0xf);
+	wr32(0x10C, 0x00018A9CU); /* POR_VAL (0xa9c) | IO_PAD_PWR_SWITCH_EN (0x8000) | IO_PAD_PWR_SWITCH (0x10000) */
 
-	/* 1. Enable SDHCI Host Controller Mode (HC_MODE_EN | FF_CLK_SW_RST_DIS) */
-	if ((hc_before & 1U) == 0) {
-		*msm_hc_mode = hc_before | 0x2001U;
-		__builtin_arm_dsb(0xf);
-	}
-	/* 2. Acknowledge any pending Qualcomm power-control handshake */
-	if (pwrctl_before != 0) {
-		*msm_pwrctl_clr = pwrctl_before;
-		__builtin_arm_dsb(0xf);
-		*msm_pwrctl_ctl = 0x1U; /* CORE_PWRCTL_BUS_SUCCESS */
-		__builtin_arm_dsb(0xf);
-	}
-
-	/* 3. Re-enable Bus Power (0x0B = 1.8V + ON) and 8-bit width (0x20) if HC_MODE reset them */
-	uint32_t hctl_cur = rd32(SDHCI_HOST_CONTROL);
-	if (((hctl_cur >> 8) & 0xFFU) == 0) {
-		wr32(SDHCI_HOST_CONTROL, (hctl_cur & 0xFFFF00FFU) | (0x0BU << 8));
-		uint64_t pdl = emmc_deadline_us(50000);
-		while (mach_absolute_time() < pdl) {
-			uint32_t ps = *msm_pwrctl_stat;
-			if (ps != 0) {
-				*msm_pwrctl_clr = ps;
-				__builtin_arm_dsb(0xf);
-				*msm_pwrctl_ctl = 0x1U;
-				__builtin_arm_dsb(0xf);
-				break;
-			}
-			__asm__ volatile ("yield");
-		}
-	}
-
-	/* 4. Re-enable Internal Clock + SD Clock (bits 0 and 2 of CLOCK_CONTROL) */
-	uint32_t clk_cur = rd32(SDHCI_CLOCK_CONTROL);
-	if ((clk_cur & 0x05U) != 0x05U) {
-		wr32(SDHCI_CLOCK_CONTROL, (clk_cur & 0xFFFF0000U) | (clk_cur & 0xFF00U) | 0x01U);
-		uint64_t cdl = emmc_deadline_us(50000);
-		while (mach_absolute_time() < cdl) {
-			if (rd32(SDHCI_CLOCK_CONTROL) & 0x02U) {
-				break;
-			}
-			__asm__ volatile ("yield");
-		}
-		wr32(SDHCI_CLOCK_CONTROL, rd32(SDHCI_CLOCK_CONTROL) | 0x04U);
-	}
-
+	/* 2. Enable HC_MODE in TWO SEPARATE WRITES: bit 0 (HC_MODE_EN) first, THEN bit 13 (FF_CLK_SW_RST_DIS)! */
+	uint32_t hc_before = *msm_hc_mode;
+	*msm_hc_mode = hc_before | 0x00000001U;
+	__builtin_arm_dsb(0xf);
+	uint32_t hc_mid = *msm_hc_mode;
+	*msm_hc_mode = hc_mid | 0x00002001U;
+	__builtin_arm_dsb(0xf);
 	uint32_t hc_after = *msm_hc_mode;
-	uint32_t pwrctl_after = *msm_pwrctl_stat;
 
+	/* Drain any stale PWRCTL request */
+	emmc_pwrctl_ack(msm_base);
+
+	/* Save host control settings before RESET_ALL */
+	uint32_t saved_hctl = rd32(SDHCI_HOST_CONTROL);
+	uint32_t saved_hc2  = rd32(0x3C);
+
+	/* 3. SDHCI_RESET_ALL (0x01 at byte 0x2F) + ACK BUS_OFF */
+	wr32(SDHCI_CLOCK_CONTROL, (rd32(SDHCI_CLOCK_CONTROL) & 0x00FFFFFFU) | (0x01U << 24));
+	uint64_t rdl = emmc_deadline_us(50000);
+	while (mach_absolute_time() < rdl) {
+		if (((rd32(SDHCI_CLOCK_CONTROL) >> 24) & 0x01U) == 0) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+	emmc_pwrctl_ack(msm_base);
+
+	/* Re-assert MCLK_SEL_DFLT (2 << 8) + 1.8V IO pad */
+	wr32(0x10C, (rd32(0x10C) & ~0x00000300U) | (2U << 8) | 0x00018000U);
+
+	/* Restore host control (8-bit, no DMA) and turn on 1.8V bus power (0x0B) + ACK BUS_ON */
+	wr32(SDHCI_HOST_CONTROL, ((saved_hctl & 0x000000E7U) | (0x0BU << 8)));
+	wr32(0x3C, saved_hc2);
+	emmc_pwrctl_ack(msm_base);
+
+	/* 4. Enable internal clock -> wait INT_CLK_STABLE -> enable SD_CLK_EN (divider 0) */
+	wr32(SDHCI_CLOCK_CONTROL, 0x000E0000U); /* timeout=0x0E, clk=0 */
+	wr32(SDHCI_CLOCK_CONTROL, 0x000E0001U); /* INT_CLK_EN */
+	uint64_t cdl = emmc_deadline_us(150000);
+	while (mach_absolute_time() < cdl) {
+		if (rd32(SDHCI_CLOCK_CONTROL) & 0x0002U) {
+			break;
+		}
+		__asm__ volatile ("yield");
+	}
+	wr32(SDHCI_CLOCK_CONTROL, (rd32(SDHCI_CLOCK_CONTROL) & 0x00FF0003U) | 0x0004U);
+
+	/* 5. Route card clock output: bypass DLL if DLL is powered down / unlocked */
+	uint32_t dll = rd32(0x100);
+	uint32_t dll_st = rd32(0x108);
+	bool dll_live = (dll & 0x00010000U) && !(dll & 0x60000000U) && (dll_st & 0x00000080U);
+	if (!dll_live && (dll & 0x00040000U)) {
+		wr32(0x100, dll & ~0x00040000U); /* clear CORE_CK_OUT_EN */
+	}
+
+	uint32_t pwrctl_after = *msm_pwrctl_stat;
 	uint32_t vspec = rd32(0x10C);
 	uint16_t ver = (uint16_t)(rd32(0xFC) >> 16);
-	uint32_t caps = rd32(SDHCI_CAPABILITIES);
 	uint32_t pstate = rd32(SDHCI_PRESENT_STATE);
 	uint32_t hctl = rd32(SDHCI_HOST_CONTROL);
 	uint16_t clk = (uint16_t)(rd32(SDHCI_CLOCK_CONTROL) & 0xFFFFU);
 	uint8_t pwr = (uint8_t)((hctl >> 8) & 0xFFU);
-	printf("emmc: sdhci-msm ver=0x%x pstate=0x%x hctl=0x%x clk=0x%x pwr=0x%x\n",
-	    ver, pstate, hctl, clk, pwr);
-	printf("emmc: gcc=0x%x->0x%x hc=0x%x->0x%x pwrctl=0x%x->0x%x vspec=0x%x\n",
-	    gcc_before, gcc_after, hc_before, hc_after, pwrctl_before, pwrctl_after, vspec);
-	(void)caps;
+	printf("emmc: takeover ver=0x%x hc=0x%x->0x%x pstate=0x%x clk=0x%x pwr=0x%x\n",
+	    ver, hc_before, hc_after, pstate, clk, pwr);
+	printf("emmc: gcc=0x%x->0x%x pwrctl=0x%x vspec=0x%x dll=0x%x(st=0x%x)\n",
+	    gcc_before, gcc_after, pwrctl_after, vspec, rd32(0x100), dll_st);
 
 	lck_mtx_lock(&emmc_lock);
-	int err = emmc_card_wake(gcc_base);
+	int err = emmc_card_wake(gcc_base, msm_base);
 	uint8_t hdr[EMMC_SECTOR_SIZE];
 	if (err == 0) {
 		err = emmc_read_sector_locked(1, hdr);
