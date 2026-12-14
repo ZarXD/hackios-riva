@@ -89,44 +89,12 @@ static struct emmc_part emmc_parts[EMMC_MAX_PARTS];
 static uint32_t emmc_part_count;
 static int emmc_bmajor = -1, emmc_cmajor = -1;
 
-static inline uint8_t
-rd8(uint32_t off)
-{
-	uint8_t v = *(volatile uint8_t *)(emmc_base + off);
-	__builtin_arm_dsb(0xf);
-	return v;
-}
-
-static inline uint16_t
-rd16(uint32_t off)
-{
-	uint16_t v = *(volatile uint16_t *)(emmc_base + off);
-	__builtin_arm_dsb(0xf);
-	return v;
-}
-
 static inline uint32_t
 rd32(uint32_t off)
 {
 	uint32_t v = *(volatile uint32_t *)(emmc_base + off);
 	__builtin_arm_dsb(0xf);
 	return v;
-}
-
-static inline void
-wr8(uint32_t off, uint8_t v)
-{
-	__builtin_arm_dsb(0xf);
-	*(volatile uint8_t *)(emmc_base + off) = v;
-	__builtin_arm_dsb(0xf);
-}
-
-static inline void
-wr16(uint32_t off, uint16_t v)
-{
-	__builtin_arm_dsb(0xf);
-	*(volatile uint16_t *)(emmc_base + off) = v;
-	__builtin_arm_dsb(0xf);
 }
 
 static inline void
@@ -140,9 +108,10 @@ wr32(uint32_t off, uint32_t v)
 static void
 emmc_reset_lines(void)
 {
-	wr8(SDHCI_SOFTWARE_RESET, 0x06); /* CMD + DAT reset */
+	uint32_t v = rd32(SDHCI_CLOCK_CONTROL);
+	wr32(SDHCI_CLOCK_CONTROL, v | (0x06U << 24)); /* SW_RESET CMD + DAT at byte 0x2F */
 	for (int i = 0; i < 10000; i++) {
-		if ((rd8(SDHCI_SOFTWARE_RESET) & 0x06) == 0) {
+		if (((rd32(SDHCI_CLOCK_CONTROL) >> 24) & 0x06U) == 0) {
 			break;
 		}
 		delay(1);
@@ -153,10 +122,10 @@ static int
 emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 {
 	uint32_t timeout;
-	uint16_t status, err;
+	uint32_t istat;
 
 	/* Wait for CMD and DAT lines idle */
-	for (timeout = 100000; timeout > 0; timeout--) {
+	for (timeout = 50000; timeout > 0; timeout--) {
 		if ((rd32(SDHCI_PRESENT_STATE) & (SDHCI_STATE_CMD_INHIBIT | SDHCI_STATE_DAT_INHIBIT)) == 0) {
 			break;
 		}
@@ -168,66 +137,63 @@ emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 		return EBUSY;
 	}
 
-	/* Clear previous interrupts and enable status bits for polling (no IRQ signals) */
-	wr16(SDHCI_INT_STATUS, 0xFFFF);
-	wr16(SDHCI_ERR_INT_STATUS, 0xFFFF);
-	wr16(SDHCI_INT_ENABLE, SDHCI_INT_CMD_COMPLETE | SDHCI_INT_XFER_COMPLETE | SDHCI_INT_BUF_RD_READY);
-	wr16(SDHCI_ERR_INT_ENABLE, 0xFFFF);
-	wr16(SDHCI_SIGNAL_ENABLE, 0);
-	wr16(SDHCI_ERR_SIGNAL_ENABLE, 0);
-	wr8(SDHCI_TIMEOUT_CONTROL, 0x0E);
+	/* All 32-bit aligned writes (Qualcomm sdhci-msm AHB requirement) */
+	wr32(SDHCI_INT_STATUS, 0xFFFFFFFFU);
+	wr32(SDHCI_INT_ENABLE, 0xFFFF0033U);     /* ERR_EN=0xFFFF, NORM_EN=CMD|XFER|BUF_RD_READY */
+	wr32(SDHCI_SIGNAL_ENABLE, 0x00000000U);  /* pure polling, no IRQ */
 
-	/* PIO single-block read (512 bytes) */
-	wr16(SDHCI_BLOCK_SIZE, EMMC_SECTOR_SIZE);
-	wr16(SDHCI_BLOCK_COUNT, 1);
+	/* Set timeout control byte (0x2E) = 0x0E while keeping clock control (0x2C..0x2D) */
+	uint32_t clk_to = rd32(SDHCI_CLOCK_CONTROL);
+	wr32(SDHCI_CLOCK_CONTROL, (clk_to & 0x0000FFFFU) | (0x0EU << 16));
+
+	/* PIO single-block read (512 bytes): combined 32-bit writes */
+	wr32(SDHCI_BLOCK_SIZE, (1U << 16) | EMMC_SECTOR_SIZE);
 	wr32(SDHCI_ARGUMENT, (uint32_t)lba);
-	wr16(SDHCI_TRANSFER_MODE, SDHCI_TRNS_READ);
-	wr16(SDHCI_COMMAND, (uint16_t)((17U << 8) | SDHCI_CMD_DATA | SDHCI_CMD_IDX_CHK | SDHCI_CMD_CRC_CHK | SDHCI_CMD_RESP_48));
+	uint32_t cmd = (17U << 8) | SDHCI_CMD_DATA | SDHCI_CMD_IDX_CHK | SDHCI_CMD_CRC_CHK | SDHCI_CMD_RESP_48;
+	wr32(SDHCI_TRANSFER_MODE, (cmd << 16) | SDHCI_TRNS_READ);
 
 	/* Wait for CMD_COMPLETE */
-	for (timeout = 100000; timeout > 0; timeout--) {
-		status = rd16(SDHCI_INT_STATUS);
-		if (status & SDHCI_INT_ERROR) {
-			err = rd16(SDHCI_ERR_INT_STATUS);
-			printf("emmc: CMD17 lba=%llu cmd err=0x%x int=0x%x\n", (unsigned long long)lba, err, status);
-			wr16(SDHCI_ERR_INT_STATUS, err);
-			wr16(SDHCI_INT_STATUS, status);
+	for (timeout = 50000; timeout > 0; timeout--) {
+		istat = rd32(SDHCI_INT_STATUS);
+		if (istat & SDHCI_INT_ERROR) {
+			printf("emmc: CMD17 lba=%llu cmd istat=0x%x pstate=0x%x\n",
+			    (unsigned long long)lba, istat, rd32(SDHCI_PRESENT_STATE));
+			wr32(SDHCI_INT_STATUS, istat);
 			emmc_reset_lines();
 			return EIO;
 		}
-		if (status & SDHCI_INT_CMD_COMPLETE) {
-			wr16(SDHCI_INT_STATUS, SDHCI_INT_CMD_COMPLETE);
+		if (istat & SDHCI_INT_CMD_COMPLETE) {
+			wr32(SDHCI_INT_STATUS, SDHCI_INT_CMD_COMPLETE);
 			break;
 		}
 		delay(1);
 	}
 	if (timeout == 0) {
-		printf("emmc: CMD17 lba=%llu cmd timeout int=0x%x pstate=0x%x\n",
-		    (unsigned long long)lba, rd16(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
+		printf("emmc: CMD17 lba=%llu cmd timeout istat=0x%x pstate=0x%x\n",
+		    (unsigned long long)lba, rd32(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
 		emmc_reset_lines();
 		return ETIMEDOUT;
 	}
 
 	/* Wait for BUFFER_READ_READY */
-	for (timeout = 200000; timeout > 0; timeout--) {
-		status = rd16(SDHCI_INT_STATUS);
-		if (status & SDHCI_INT_ERROR) {
-			err = rd16(SDHCI_ERR_INT_STATUS);
-			printf("emmc: CMD17 lba=%llu data err=0x%x int=0x%x\n", (unsigned long long)lba, err, status);
-			wr16(SDHCI_ERR_INT_STATUS, err);
-			wr16(SDHCI_INT_STATUS, status);
+	for (timeout = 50000; timeout > 0; timeout--) {
+		istat = rd32(SDHCI_INT_STATUS);
+		if (istat & SDHCI_INT_ERROR) {
+			printf("emmc: CMD17 lba=%llu data istat=0x%x pstate=0x%x\n",
+			    (unsigned long long)lba, istat, rd32(SDHCI_PRESENT_STATE));
+			wr32(SDHCI_INT_STATUS, istat);
 			emmc_reset_lines();
 			return EIO;
 		}
-		if (status & SDHCI_INT_BUF_RD_READY) {
-			wr16(SDHCI_INT_STATUS, SDHCI_INT_BUF_RD_READY);
+		if (istat & SDHCI_INT_BUF_RD_READY) {
+			wr32(SDHCI_INT_STATUS, SDHCI_INT_BUF_RD_READY);
 			break;
 		}
 		delay(1);
 	}
 	if (timeout == 0) {
-		printf("emmc: CMD17 lba=%llu buf timeout int=0x%x pstate=0x%x\n",
-		    (unsigned long long)lba, rd16(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
+		printf("emmc: CMD17 lba=%llu buf timeout istat=0x%x pstate=0x%x\n",
+		    (unsigned long long)lba, rd32(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
 		emmc_reset_lines();
 		return ETIMEDOUT;
 	}
@@ -239,16 +205,14 @@ emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
 	}
 
 	/* Wait for TRANSFER_COMPLETE */
-	for (timeout = 100000; timeout > 0; timeout--) {
-		status = rd16(SDHCI_INT_STATUS);
-		if (status & SDHCI_INT_XFER_COMPLETE) {
-			wr16(SDHCI_INT_STATUS, SDHCI_INT_XFER_COMPLETE);
+	for (timeout = 50000; timeout > 0; timeout--) {
+		istat = rd32(SDHCI_INT_STATUS);
+		if (istat & SDHCI_INT_XFER_COMPLETE) {
+			wr32(SDHCI_INT_STATUS, SDHCI_INT_XFER_COMPLETE);
 			break;
 		}
-		if (status & SDHCI_INT_ERROR) {
-			err = rd16(SDHCI_ERR_INT_STATUS);
-			wr16(SDHCI_ERR_INT_STATUS, err);
-			wr16(SDHCI_INT_STATUS, status);
+		if (istat & SDHCI_INT_ERROR) {
+			wr32(SDHCI_INT_STATUS, istat);
 			emmc_reset_lines();
 			return EIO;
 		}
@@ -488,13 +452,14 @@ hakios_emmc_init(void)
 		return;
 	}
 
-	uint16_t ver = rd16(SDHCI_HOST_VERSION);
+	uint16_t ver = (uint16_t)(rd32(0xFC) >> 16);
 	uint32_t caps = rd32(SDHCI_CAPABILITIES);
 	uint32_t pstate = rd32(SDHCI_PRESENT_STATE);
-	uint16_t clk = rd16(SDHCI_CLOCK_CONTROL);
-	uint8_t pwr = rd8(SDHCI_POWER_CONTROL);
-	printf("emmc: sdhci-msm at 0x%llx ver=0x%x caps=0x%x pstate=0x%x clk=0x%x pwr=0x%x\n",
-	    (unsigned long long)EMMC_SDHCI_PA, ver, caps, pstate, clk, pwr);
+	uint32_t hctl = rd32(SDHCI_HOST_CONTROL);
+	uint16_t clk = (uint16_t)(rd32(SDHCI_CLOCK_CONTROL) & 0xFFFFU);
+	uint8_t pwr = (uint8_t)((hctl >> 8) & 0xFFU);
+	printf("emmc: sdhci-msm at 0x%llx ver=0x%x caps=0x%x pstate=0x%x hctl=0x%x clk=0x%x pwr=0x%x\n",
+	    (unsigned long long)EMMC_SDHCI_PA, ver, caps, pstate, hctl, clk, pwr);
 
 	uint8_t hdr[EMMC_SECTOR_SIZE];
 	lck_mtx_lock(&emmc_lock);
