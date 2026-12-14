@@ -416,6 +416,12 @@ def patch_armv80_cortex_a53(upstream: Path) -> None:
         '-mcpu=cortex-a53 -mno-outline-atomics -U__ARM_ARCH_8_2__ -U__ARM_ARCH_8_1__ -Dcurrent_uthread=pthread_kext_current_uthread -D__DARWIN_64_BIT_INO_T=1 -DARM64_BOARD_CONFIG_BCM2837 \\',
         'force Cortex-A53 ARMv8.0-A for libpthread_kext.a',
     )
+    replace_once(
+        upstream / 'kernel/build.sh',
+        'FW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
+        'sed -i.bak \'s|#error "Expecting CAS implementation of os_atomic_rmw_loop()"|/* ARMv8.0 LL/SC ok */|\' "$XNU_SRC/osfmk/kern/sched_clutch.c"\nFW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
+        'allow ARMv8.0 LL/SC os_atomic_rmw_loop in sched_clutch.c',
+    )
 
 
 def main() -> int:
