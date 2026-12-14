@@ -441,8 +441,8 @@ def patch_armv80_cortex_a53(upstream: Path) -> None:
     replace_once(
         upstream / 'kernel/build.sh',
         'FW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
-        'sed -i.bak \'s|#error "Expecting CAS implementation of os_atomic_rmw_loop()"|/* ARMv8.0 LL/SC ok */|\' "$XNU_SRC/osfmk/kern/sched_clutch.c"\npython3 "$HAKIOS/../scripts/patch_video_console_24bit.py" "$XNU_SRC/osfmk/console/video_console.c"\npython3 "$HAKIOS/../scripts/patch_panic_print.py" "$XNU_SRC/osfmk/kern/debug.c"\nFW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
-        'allow ARMv8.0 LL/SC in sched_clutch.c and patch video_console.c + debug.c',
+        'sed -i.bak \'s|#error "Expecting CAS implementation of os_atomic_rmw_loop()"|/* ARMv8.0 LL/SC ok */|\' "$XNU_SRC/osfmk/kern/sched_clutch.c"\npython3 "$HAKIOS/../scripts/patch_video_console_24bit.py" "$XNU_SRC/osfmk/console/video_console.c"\npython3 "$HAKIOS/../scripts/patch_panic_print.py" "$XNU_SRC"\nFW=$XNU_SRC/bsd/dev/board/focaltech_fw.h',
+        'allow ARMv8.0 LL/SC in sched_clutch.c and patch video_console.c + debug.c + model_dep.c',
     )
     replace_once(
         upstream / 'arch/arm64/boot/src/run.c',
