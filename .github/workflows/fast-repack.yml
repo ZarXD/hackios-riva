@@ -1,0 +1,68 @@
+name: Fast Repack - Loader + OpenDuet (30s)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: 'Stage 2/3 macOS run ID providing mach.development.bcm2837 and root.img'
+        required: true
+        default: '49272617904'
+      cmdline:
+        description: 'Kernel boot-args'
+        required: true
+        default: 'rd=md0 cpus=4 -v serial=3 debug=0x14e keepsyms=1'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout hackios-riva
+        uses: actions/checkout@v4
+
+      - name: Install clang/lld
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang lld llvm python3
+
+      - name: Download prebuilt XNU kernel and Darwin APFS root.img
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p prebuilt dist
+          gh run download "${{ inputs.kernel_run_id }}" -n riva-stage2-xnu -D prebuilt
+          ls -lh prebuilt/
+
+      - name: Shallow-clone HakiOS upstream and apply riva board + patches
+        run: |
+          git clone --depth 1 https://github.com/oosexgang/hakios-xnu-kernel.git upstream
+          cp -r board/riva upstream/arch/arm64/boot/dts/riva
+          python3 scripts/apply_riva_patches.py upstream
+
+      - name: Rebuild loader.efi (15s)
+        run: |
+          cd upstream
+          arch/arm64/boot/build.sh
+          cp arch/arm64/boot/loader.efi ../dist/loader.efi
+
+      - name: Pack riva-xnu-stage2.img with new loader.efi and cmdline
+        run: |
+          python3 scripts/pack_riva_stage2.py \
+            --hakios upstream \
+            --dtb hardware/riva.dtb \
+            --loader dist/loader.efi \
+            --kernel prebuilt/mach.development.bcm2837 \
+            --ramdisk prebuilt/root.img \
+            --cmdline "${{ inputs.cmdline }}" \
+            --out dist
+          ls -lh dist/
+
+      - name: Upload fast-repacked image
+        uses: actions/upload-artifact@v4
+        with:
+          name: riva-fast-repack
+          path: dist/riva-xnu-stage2.img

@@ -429,6 +429,27 @@ def patch_armv80_cortex_a53(upstream: Path) -> None:
         'set 24-bit rowBytes (720*3) for riva LK splash framebuffer',
     )
     replace_once(
+        upstream / 'arch/arm64/boot/src/run.c',
+        '''\tuint64_t cpu_mpidr[8] = { kernel_mpidr };
+\tint cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
+
+\tif (more_cores) {
+\t\tfor (int distance = 1; distance < plat->cores; distance++) {
+\t\t\tfor (int side = 0; side < 2; side++) {
+\t\t\t\tint core = side == 0 ? boot_core + distance : boot_core - distance;
+\t\t\t\tuint64_t mpidr = (uint64_t)core << plat->core_shift;''',
+        '''\tuint64_t cpu_mpidr[8] = { kernel_mpidr };
+\tuint64_t mpidr_base = (plat->core_shift == 0) ? (kernel_mpidr & ~0xFFULL) : 0;
+\tint cpu_count = 1, boot_core = (int)((kernel_mpidr - mpidr_base) >> plat->core_shift);
+
+\tif (more_cores) {
+\t\tfor (int distance = 1; distance < plat->cores; distance++) {
+\t\t\tfor (int side = 0; side < 2; side++) {
+\t\t\t\tint core = side == 0 ? boot_core + distance : boot_core - distance;
+\t\t\t\tuint64_t mpidr = mpidr_base | ((uint64_t)core << plat->core_shift);''',
+        'preserve cluster MPIDR prefix (0x100..0x103) for MSM8917 4-core SMP',
+    )
+    replace_once(
         upstream / 'tools/qemu-root.sh',
         'IPHONEOS_DEPLOYMENT_TARGET=16.5 "$L/clang" -target arm64-apple-darwin -O2 -ffreestanding -fno-builtin \\',
         'IPHONEOS_DEPLOYMENT_TARGET=16.5 "$L/clang" -target arm64-apple-darwin -mcpu=cortex-a53 -mno-outline-atomics -Xclang -target-feature -Xclang -lse -O2 -ffreestanding -fno-builtin \\',
