@@ -913,6 +913,42 @@ toPanel(uint8_t * to, const uint8_t * from, size_t bytes)''',
     )
 
 
+def patch_sdhci_emmc(upstream: Path) -> None:
+    import shutil
+
+    src = Path(__file__).resolve().parent.parent / 'drivers' / 'sdhci_emmc.c'
+    dst = upstream / 'drivers' / 'board' / 'sdhci_emmc.c'
+    shutil.copy2(src, dst)
+    print(f'Copied {src.name} -> {dst}')
+
+    replace_once(
+        upstream / 'kernel/patches/0001-build.patch',
+        '''@@ -108,6 +108,61 @@ bsd/dev/munge.c \t\t\toptional config_requires_u32_munging''',
+        '''@@ -108,6 +108,62 @@ bsd/dev/munge.c \t\t\toptional config_requires_u32_munging''',
+        'bump bsd/conf/files hunk count for sdhci_emmc.c',
+    )
+    replace_once(
+        upstream / 'kernel/patches/0001-build.patch',
+        '+bsd/dev/board/ufs.c\tstandard\n',
+        '+bsd/dev/board/ufs.c\tstandard\n+bsd/dev/board/sdhci_emmc.c\tstandard\n',
+        'add bsd/dev/board/sdhci_emmc.c to bsd/conf/files',
+    )
+    replace_once(
+        upstream / 'drivers/board/drivers.c',
+        '''\tif (CONFIG_QCOM_UFS) {
+\t\thakios_ufs_init();  /* the phone's storage, read only */
+\t}''',
+        '''\tif (CONFIG_QCOM_UFS) {
+\t\thakios_ufs_init();  /* the phone's storage, read only */
+\t}
+\t{
+\t\textern void hakios_emmc_init(void);
+\t\thakios_emmc_init();  /* Redmi 5A (riva) sdhci-msm eMMC, read only */
+\t}''',
+        'call hakios_emmc_init() in drivers.c',
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(f'Usage: {sys.argv[0]} <path-to-hakios-upstream>', file=sys.stderr)
@@ -925,7 +961,8 @@ def main() -> int:
     patch_ram_reclaim(upstream)
     patch_a64emu_lse(upstream)
     patch_mini_iomfb_24bit(upstream)
-    print('All riva GICv2/Cortex-A53/ARMv8.0/24-bit/RAM-reclaim/LSE-emu/IOMFB-24bit patches applied cleanly.')
+    patch_sdhci_emmc(upstream)
+    print('All riva GICv2/Cortex-A53/ARMv8.0/24-bit/RAM-reclaim/LSE-emu/IOMFB-24bit/eMMC patches applied cleanly.')
     return 0
 
 

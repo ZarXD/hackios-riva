@@ -1,0 +1,597 @@
+/*
+ * Minimal read-only Qualcomm sdhci-msm eMMC driver for Xiaomi Redmi 5A (riva, MSM8917).
+ *
+ * Uses the already-initialized eMMC controller at 0x07824900 (clocked and left in TRAN
+ * state by Little Kernel) in pure PIO mode (CMD17 READ_SINGLE_BLOCK via BUFFER_DATA_PORT).
+ *
+ * 100% READ-ONLY BY CONSTRUCTION: no write commands exist in this file.
+ * Parses the GPT at LBA 1..33 and publishes /dev/emmc_<name> and /dev/remmc_<name>
+ * so HakiOS APFS root_apfs=emmc_<name> can mount directly from internal eMMC.
+ */
+
+#include <kern/clock.h>
+#include <kern/kalloc.h>
+#include <kern/locks.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <mach/vm_param.h>
+#include <miscfs/devfs/devfs.h>
+#include <pexpert/pexpert.h>
+#include <sys/buf.h>
+#include <sys/conf.h>
+#include <sys/disk.h>
+#include <sys/errno.h>
+#include <sys/fcntl.h>
+#include <sys/proc.h>
+#include <sys/systm.h>
+#include <sys/uio.h>
+#include <vm/pmap.h>
+#include "board.h"
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+#define EMMC_SDHCI_PA           0x07824900ULL
+#define EMMC_SDHCI_SIZE         0x1000ULL
+#define EMMC_SECTOR_SIZE        512U
+#define EMMC_MAX_PARTS          64
+
+/* Standard SDHCI 3.0 register offsets */
+#define SDHCI_BLOCK_SIZE        0x04
+#define SDHCI_BLOCK_COUNT       0x06
+#define SDHCI_ARGUMENT          0x08
+#define SDHCI_TRANSFER_MODE     0x0C
+#define SDHCI_COMMAND           0x0E
+#define SDHCI_RESPONSE0         0x10
+#define SDHCI_BUFFER_DATA_PORT  0x20
+#define SDHCI_PRESENT_STATE     0x24
+#define SDHCI_HOST_CONTROL      0x28
+#define SDHCI_POWER_CONTROL     0x29
+#define SDHCI_CLOCK_CONTROL     0x2C
+#define SDHCI_TIMEOUT_CONTROL   0x2E
+#define SDHCI_SOFTWARE_RESET    0x2F
+#define SDHCI_INT_STATUS        0x30
+#define SDHCI_ERR_INT_STATUS    0x32
+#define SDHCI_INT_ENABLE        0x34
+#define SDHCI_ERR_INT_ENABLE    0x36
+#define SDHCI_SIGNAL_ENABLE     0x38
+#define SDHCI_ERR_SIGNAL_ENABLE 0x3A
+#define SDHCI_CAPABILITIES      0x40
+#define SDHCI_HOST_VERSION      0xFE
+
+#define SDHCI_STATE_CMD_INHIBIT (1U << 0)
+#define SDHCI_STATE_DAT_INHIBIT (1U << 1)
+
+#define SDHCI_INT_CMD_COMPLETE  (1U << 0)
+#define SDHCI_INT_XFER_COMPLETE (1U << 1)
+#define SDHCI_INT_BUF_RD_READY  (1U << 5)
+#define SDHCI_INT_ERROR         (1U << 15)
+
+#define SDHCI_TRNS_READ         (1U << 4)
+#define SDHCI_CMD_RESP_48       0x02U
+#define SDHCI_CMD_CRC_CHK       0x08U
+#define SDHCI_CMD_IDX_CHK       0x10U
+#define SDHCI_CMD_DATA          0x20U
+
+struct emmc_part {
+	char name[40];
+	uint64_t first_lba;
+	uint64_t last_lba;
+	uint64_t sectors;
+	uint32_t bsize;
+};
+
+static LCK_GRP_DECLARE(emmc_lck_grp, "hakios-emmc");
+static LCK_MTX_DECLARE(emmc_lock, &emmc_lck_grp);
+
+static vm_offset_t emmc_base;
+static bool emmc_ready;
+static struct emmc_part emmc_parts[EMMC_MAX_PARTS];
+static uint32_t emmc_part_count;
+static int emmc_bmajor = -1, emmc_cmajor = -1;
+
+static inline uint8_t
+rd8(uint32_t off)
+{
+	uint8_t v = *(volatile uint8_t *)(emmc_base + off);
+	__builtin_arm_dsb(0xf);
+	return v;
+}
+
+static inline uint16_t
+rd16(uint32_t off)
+{
+	uint16_t v = *(volatile uint16_t *)(emmc_base + off);
+	__builtin_arm_dsb(0xf);
+	return v;
+}
+
+static inline uint32_t
+rd32(uint32_t off)
+{
+	uint32_t v = *(volatile uint32_t *)(emmc_base + off);
+	__builtin_arm_dsb(0xf);
+	return v;
+}
+
+static inline void
+wr8(uint32_t off, uint8_t v)
+{
+	__builtin_arm_dsb(0xf);
+	*(volatile uint8_t *)(emmc_base + off) = v;
+	__builtin_arm_dsb(0xf);
+}
+
+static inline void
+wr16(uint32_t off, uint16_t v)
+{
+	__builtin_arm_dsb(0xf);
+	*(volatile uint16_t *)(emmc_base + off) = v;
+	__builtin_arm_dsb(0xf);
+}
+
+static inline void
+wr32(uint32_t off, uint32_t v)
+{
+	__builtin_arm_dsb(0xf);
+	*(volatile uint32_t *)(emmc_base + off) = v;
+	__builtin_arm_dsb(0xf);
+}
+
+static void
+emmc_reset_lines(void)
+{
+	wr8(SDHCI_SOFTWARE_RESET, 0x06); /* CMD + DAT reset */
+	for (int i = 0; i < 10000; i++) {
+		if ((rd8(SDHCI_SOFTWARE_RESET) & 0x06) == 0) {
+			break;
+		}
+		delay(1);
+	}
+}
+
+static int
+emmc_read_sector_locked(uint64_t lba, uint8_t *dst)
+{
+	uint32_t timeout;
+	uint16_t status, err;
+
+	/* Wait for CMD and DAT lines idle */
+	for (timeout = 100000; timeout > 0; timeout--) {
+		if ((rd32(SDHCI_PRESENT_STATE) & (SDHCI_STATE_CMD_INHIBIT | SDHCI_STATE_DAT_INHIBIT)) == 0) {
+			break;
+		}
+		delay(1);
+	}
+	if (timeout == 0) {
+		printf("emmc: busy timeout pstate=0x%x\n", rd32(SDHCI_PRESENT_STATE));
+		emmc_reset_lines();
+		return EBUSY;
+	}
+
+	/* Clear previous interrupts and enable status bits for polling (no IRQ signals) */
+	wr16(SDHCI_INT_STATUS, 0xFFFF);
+	wr16(SDHCI_ERR_INT_STATUS, 0xFFFF);
+	wr16(SDHCI_INT_ENABLE, SDHCI_INT_CMD_COMPLETE | SDHCI_INT_XFER_COMPLETE | SDHCI_INT_BUF_RD_READY);
+	wr16(SDHCI_ERR_INT_ENABLE, 0xFFFF);
+	wr16(SDHCI_SIGNAL_ENABLE, 0);
+	wr16(SDHCI_ERR_SIGNAL_ENABLE, 0);
+	wr8(SDHCI_TIMEOUT_CONTROL, 0x0E);
+
+	/* PIO single-block read (512 bytes) */
+	wr16(SDHCI_BLOCK_SIZE, EMMC_SECTOR_SIZE);
+	wr16(SDHCI_BLOCK_COUNT, 1);
+	wr32(SDHCI_ARGUMENT, (uint32_t)lba);
+	wr16(SDHCI_TRANSFER_MODE, SDHCI_TRNS_READ);
+	wr16(SDHCI_COMMAND, (uint16_t)((17U << 8) | SDHCI_CMD_DATA | SDHCI_CMD_IDX_CHK | SDHCI_CMD_CRC_CHK | SDHCI_CMD_RESP_48));
+
+	/* Wait for CMD_COMPLETE */
+	for (timeout = 100000; timeout > 0; timeout--) {
+		status = rd16(SDHCI_INT_STATUS);
+		if (status & SDHCI_INT_ERROR) {
+			err = rd16(SDHCI_ERR_INT_STATUS);
+			printf("emmc: CMD17 lba=%llu cmd err=0x%x int=0x%x\n", (unsigned long long)lba, err, status);
+			wr16(SDHCI_ERR_INT_STATUS, err);
+			wr16(SDHCI_INT_STATUS, status);
+			emmc_reset_lines();
+			return EIO;
+		}
+		if (status & SDHCI_INT_CMD_COMPLETE) {
+			wr16(SDHCI_INT_STATUS, SDHCI_INT_CMD_COMPLETE);
+			break;
+		}
+		delay(1);
+	}
+	if (timeout == 0) {
+		printf("emmc: CMD17 lba=%llu cmd timeout int=0x%x pstate=0x%x\n",
+		    (unsigned long long)lba, rd16(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
+		emmc_reset_lines();
+		return ETIMEDOUT;
+	}
+
+	/* Wait for BUFFER_READ_READY */
+	for (timeout = 200000; timeout > 0; timeout--) {
+		status = rd16(SDHCI_INT_STATUS);
+		if (status & SDHCI_INT_ERROR) {
+			err = rd16(SDHCI_ERR_INT_STATUS);
+			printf("emmc: CMD17 lba=%llu data err=0x%x int=0x%x\n", (unsigned long long)lba, err, status);
+			wr16(SDHCI_ERR_INT_STATUS, err);
+			wr16(SDHCI_INT_STATUS, status);
+			emmc_reset_lines();
+			return EIO;
+		}
+		if (status & SDHCI_INT_BUF_RD_READY) {
+			wr16(SDHCI_INT_STATUS, SDHCI_INT_BUF_RD_READY);
+			break;
+		}
+		delay(1);
+	}
+	if (timeout == 0) {
+		printf("emmc: CMD17 lba=%llu buf timeout int=0x%x pstate=0x%x\n",
+		    (unsigned long long)lba, rd16(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
+		emmc_reset_lines();
+		return ETIMEDOUT;
+	}
+
+	/* Read 512 bytes (128 x 32-bit words) from BUFFER_DATA_PORT */
+	uint32_t *words = (uint32_t *)dst;
+	for (uint32_t i = 0; i < EMMC_SECTOR_SIZE / 4; i++) {
+		words[i] = rd32(SDHCI_BUFFER_DATA_PORT);
+	}
+
+	/* Wait for TRANSFER_COMPLETE */
+	for (timeout = 100000; timeout > 0; timeout--) {
+		status = rd16(SDHCI_INT_STATUS);
+		if (status & SDHCI_INT_XFER_COMPLETE) {
+			wr16(SDHCI_INT_STATUS, SDHCI_INT_XFER_COMPLETE);
+			break;
+		}
+		if (status & SDHCI_INT_ERROR) {
+			err = rd16(SDHCI_ERR_INT_STATUS);
+			wr16(SDHCI_ERR_INT_STATUS, err);
+			wr16(SDHCI_INT_STATUS, status);
+			emmc_reset_lines();
+			return EIO;
+		}
+		delay(1);
+	}
+	return 0;
+}
+
+static int
+emmc_read_bytes(uint32_t part_idx, uint64_t byte_off, void *dst, size_t len)
+{
+	struct emmc_part *pt = &emmc_parts[part_idx];
+	uint64_t part_bytes = pt->sectors * EMMC_SECTOR_SIZE;
+	uint8_t secbuf[EMMC_SECTOR_SIZE];
+	uint8_t *out = (uint8_t *)dst;
+	size_t done = 0;
+	int err = 0;
+
+	if (byte_off >= part_bytes) {
+		return 0;
+	}
+	if (len > part_bytes - byte_off) {
+		len = (size_t)(part_bytes - byte_off);
+	}
+
+	lck_mtx_lock(&emmc_lock);
+	while (done < len) {
+		uint64_t cur = byte_off + done;
+		uint64_t lba = pt->first_lba + (cur / EMMC_SECTOR_SIZE);
+		size_t off_in_sec = (size_t)(cur % EMMC_SECTOR_SIZE);
+		size_t chunk = EMMC_SECTOR_SIZE - off_in_sec;
+		if (chunk > len - done) {
+			chunk = len - done;
+		}
+		if (off_in_sec == 0 && chunk == EMMC_SECTOR_SIZE && (((uintptr_t)(out + done) & 3) == 0)) {
+			err = emmc_read_sector_locked(lba, out + done);
+		} else {
+			err = emmc_read_sector_locked(lba, secbuf);
+			if (err == 0) {
+				bcopy(secbuf + off_in_sec, out + done, chunk);
+			}
+		}
+		if (err != 0) {
+			break;
+		}
+		done += chunk;
+	}
+	lck_mtx_unlock(&emmc_lock);
+	return err;
+}
+
+/* ---- BSD block/char device interface (read-only) ---- */
+
+static int
+emmc_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
+{
+	uint32_t part = (uint32_t)minor(dev);
+	if (!emmc_ready || part >= emmc_part_count) {
+		return ENXIO;
+	}
+	if (flags & FWRITE) {
+		return EROFS;
+	}
+	return 0;
+}
+
+static int
+emmc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+{
+	return 0;
+}
+
+static void
+emmc_strategy(buf_t bp)
+{
+	uint32_t part = (uint32_t)minor(buf_device(bp));
+	if (!emmc_ready || part >= emmc_part_count) {
+		buf_seterror(bp, ENXIO);
+		buf_biodone(bp);
+		return;
+	}
+	if (!(buf_flags(bp) & B_READ)) {
+		buf_seterror(bp, EROFS);
+		buf_biodone(bp);
+		return;
+	}
+	uint64_t byte_off = (uint64_t)buf_blkno(bp) * emmc_parts[part].bsize;
+	size_t count = (size_t)buf_count(bp);
+	caddr_t addr = NULL;
+	if (buf_map_range(bp, &addr) != 0 || addr == NULL) {
+		buf_seterror(bp, EIO);
+		buf_setresid(bp, buf_count(bp));
+		buf_biodone(bp);
+		return;
+	}
+	int err = emmc_read_bytes(part, byte_off, addr, count);
+	buf_unmap_range(bp);
+	if (err != 0) {
+		buf_seterror(bp, err);
+		buf_setresid(bp, buf_count(bp));
+	} else {
+		buf_setresid(bp, 0);
+	}
+	buf_biodone(bp);
+}
+
+static int
+emmc_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc_t p)
+{
+	uint32_t part = (uint32_t)minor(dev);
+	if (!emmc_ready || part >= emmc_part_count) {
+		return ENXIO;
+	}
+	switch (cmd) {
+	case DKIOCGETBLOCKSIZE:
+		*(uint32_t *)data = emmc_parts[part].bsize;
+		return 0;
+	case DKIOCSETBLOCKSIZE: {
+		uint32_t req = *(uint32_t *)data;
+		if (req < 512 || req > 4096 || (req & (req - 1)) != 0) {
+			return EINVAL;
+		}
+		emmc_parts[part].bsize = req;
+		return 0;
+	}
+	case DKIOCGETPHYSICALBLOCKSIZE:
+		*(uint32_t *)data = EMMC_SECTOR_SIZE;
+		return 0;
+	case DKIOCGETBLOCKCOUNT:
+		*(uint64_t *)data = (emmc_parts[part].sectors * EMMC_SECTOR_SIZE) / emmc_parts[part].bsize;
+		return 0;
+	case DKIOCISWRITABLE:
+		*(uint32_t *)data = 0;
+		return 0;
+	case DKIOCGETMAXBLOCKCOUNTREAD:
+		*(uint64_t *)data = 128;
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
+static int
+emmc_psize(dev_t dev)
+{
+	uint32_t part = (uint32_t)minor(dev);
+	return (emmc_ready && part < emmc_part_count) ? (int)emmc_parts[part].bsize : -1;
+}
+
+static int
+emmc_cread(dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	uint32_t part = (uint32_t)minor(dev);
+	if (!emmc_ready || part >= emmc_part_count) {
+		return ENXIO;
+	}
+	if (uio_offset(uio) < 0) {
+		return EINVAL;
+	}
+	uint64_t size = emmc_parts[part].sectors * EMMC_SECTOR_SIZE;
+	uint8_t *bounce = kalloc_data(4096, Z_WAITOK);
+	if (bounce == NULL) {
+		return ENOMEM;
+	}
+	int err = 0;
+	while (err == 0 && uio_resid(uio) > 0 && (uint64_t)uio_offset(uio) < size) {
+		uint64_t off = (uint64_t)uio_offset(uio);
+		size_t chunk = (size_t)uio_resid(uio);
+		if (chunk > 4096) {
+			chunk = 4096;
+		}
+		if (chunk > size - off) {
+			chunk = (size_t)(size - off);
+		}
+		err = emmc_read_bytes(part, off, bounce, chunk);
+		if (err == 0) {
+			err = uiomove((caddr_t)bounce, (int)chunk, uio);
+		}
+	}
+	kfree_data(bounce, 4096);
+	return err;
+}
+
+static const struct bdevsw emmc_bdevsw = {
+	.d_open     = emmc_open,
+	.d_close    = emmc_close,
+	.d_strategy = emmc_strategy,
+	.d_ioctl    = emmc_ioctl,
+	.d_dump     = eno_dump,
+	.d_psize    = emmc_psize,
+	.d_type     = D_DISK,
+};
+
+static const struct cdevsw emmc_cdevsw = {
+	.d_open     = emmc_open,
+	.d_close    = emmc_close,
+	.d_read     = emmc_cread,
+	.d_write    = eno_rdwrt,
+	.d_ioctl    = emmc_ioctl,
+	.d_stop     = eno_stop,
+	.d_reset    = eno_reset,
+	.d_ttys     = NULL,
+	.d_select   = eno_select,
+	.d_mmap     = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_reserved_1 = eno_getc,
+	.d_reserved_2 = eno_putc,
+	.d_type     = D_DISK,
+};
+
+static uint64_t
+le64(const uint8_t *p)
+{
+	uint64_t v = 0;
+	for (int i = 7; i >= 0; i--) {
+		v = (v << 8) | p[i];
+	}
+	return v;
+}
+
+static uint32_t
+le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+void
+hakios_emmc_init(void)
+{
+	if (hakios_board() == NULL || strcmp(hakios_board()->name, "riva") != 0) {
+		return;
+	}
+
+	emmc_base = ml_io_map(EMMC_SDHCI_PA, EMMC_SDHCI_SIZE);
+	if (emmc_base == 0) {
+		printf("emmc: ml_io_map(0x%llx) failed\n", (unsigned long long)EMMC_SDHCI_PA);
+		return;
+	}
+
+	uint16_t ver = rd16(SDHCI_HOST_VERSION);
+	uint32_t caps = rd32(SDHCI_CAPABILITIES);
+	uint32_t pstate = rd32(SDHCI_PRESENT_STATE);
+	uint16_t clk = rd16(SDHCI_CLOCK_CONTROL);
+	uint8_t pwr = rd8(SDHCI_POWER_CONTROL);
+	printf("emmc: sdhci-msm at 0x%llx ver=0x%x caps=0x%x pstate=0x%x clk=0x%x pwr=0x%x\n",
+	    (unsigned long long)EMMC_SDHCI_PA, ver, caps, pstate, clk, pwr);
+
+	uint8_t hdr[EMMC_SECTOR_SIZE];
+	lck_mtx_lock(&emmc_lock);
+	int err = emmc_read_sector_locked(1, hdr);
+	lck_mtx_unlock(&emmc_lock);
+	if (err != 0) {
+		printf("emmc: failed to read GPT header (LBA 1): err=%d\n", err);
+		return;
+	}
+	if (le64(hdr) != 0x5452415020494645ULL) { /* "EFI PART" */
+		printf("emmc: LBA 1 signature=0x%llx (expected EFI PART)\n", (unsigned long long)le64(hdr));
+		return;
+	}
+
+	uint64_t part_lba = le64(hdr + 72);
+	uint32_t num_entries = le32(hdr + 80);
+	uint32_t entry_size = le32(hdr + 84);
+	if (entry_size < 128 || entry_size > EMMC_SECTOR_SIZE) {
+		printf("emmc: unexpected GPT entry_size=%u\n", entry_size);
+		return;
+	}
+	uint32_t entries_per_sec = EMMC_SECTOR_SIZE / entry_size;
+	uint32_t total_secs = (num_entries + entries_per_sec - 1) / entries_per_sec;
+	if (total_secs > 32) {
+		total_secs = 32;
+	}
+
+	uint8_t sec[EMMC_SECTOR_SIZE];
+	for (uint32_t s = 0; s < total_secs && emmc_part_count < EMMC_MAX_PARTS; s++) {
+		lck_mtx_lock(&emmc_lock);
+		err = emmc_read_sector_locked(part_lba + s, sec);
+		lck_mtx_unlock(&emmc_lock);
+		if (err != 0) {
+			break;
+		}
+		for (uint32_t e = 0; e < entries_per_sec && emmc_part_count < EMMC_MAX_PARTS; e++) {
+			const uint8_t *ent = sec + e * entry_size;
+			uint64_t type_lo = le64(ent);
+			uint64_t type_hi = le64(ent + 8);
+			if (type_lo == 0 && type_hi == 0) {
+				continue;
+			}
+			uint64_t first_lba = le64(ent + 32);
+			uint64_t last_lba = le64(ent + 40);
+			if (last_lba < first_lba) {
+				continue;
+			}
+			struct emmc_part *pt = &emmc_parts[emmc_part_count];
+			pt->first_lba = first_lba;
+			pt->last_lba = last_lba;
+			pt->sectors = (last_lba - first_lba) + 1;
+			pt->bsize = EMMC_SECTOR_SIZE;
+			uint32_t n = 0;
+			for (uint32_t c = 0; c < 36 && n < sizeof(pt->name) - 1; c++) {
+				uint16_t ch = (uint16_t)ent[56 + c * 2] | ((uint16_t)ent[56 + c * 2 + 1] << 8);
+				if (ch == 0) {
+					break;
+				}
+				if (ch >= 'A' && ch <= 'Z') {
+					ch = (uint16_t)(ch - 'A' + 'a');
+				}
+				if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+					pt->name[n++] = (char)ch;
+				}
+			}
+			pt->name[n] = '\0';
+			if (n == 0) {
+				snprintf(pt->name, sizeof(pt->name), "p%u", emmc_part_count);
+			}
+			emmc_part_count++;
+		}
+	}
+
+	emmc_bmajor = bdevsw_add(-1, &emmc_bdevsw);
+	emmc_cmajor = (emmc_bmajor < 0) ? -1 : cdevsw_add_with_bdev(-1, &emmc_cdevsw, emmc_bmajor);
+	if (emmc_bmajor < 0 || emmc_cmajor < 0) {
+		printf("emmc: failed to register bdevsw/cdevsw\n");
+		return;
+	}
+
+	emmc_ready = true;
+	for (uint32_t i = 0; i < emmc_part_count; i++) {
+		devfs_make_node(makedev(emmc_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
+		    "emmc_%s", emmc_parts[i].name);
+		devfs_make_node(makedev(emmc_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640,
+		    "remmc_%s", emmc_parts[i].name);
+	}
+
+	printf("emmc: GPT OK, %u partitions published as /dev/emmc_*\n", emmc_part_count);
+	for (uint32_t i = 0; i < emmc_part_count; i++) {
+		uint64_t mb = (emmc_parts[i].sectors * EMMC_SECTOR_SIZE) >> 20;
+		if (mb >= 32 || strcmp(emmc_parts[i].name, "boot") == 0 || strcmp(emmc_parts[i].name, "darwin") == 0) {
+			printf("emmc:   %-14s lba=%llu..%llu (%llu MB)\n",
+			    emmc_parts[i].name,
+			    (unsigned long long)emmc_parts[i].first_lba,
+			    (unsigned long long)emmc_parts[i].last_lba,
+			    (unsigned long long)mb);
+		}
+	}
+}
