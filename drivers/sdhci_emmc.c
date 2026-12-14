@@ -245,7 +245,7 @@ emmc_card_init(void)
 
 	/* Drop to 1-bit bus width, clear UHS/HS200 mode, and set real GCC clock to 400 kHz */
 	uint32_t vspec = rd32(0x10C);
-	wr32(0x10C, vspec & ~0x00000300U); /* CORE_HC_MCLK_SEL = 0b00 */
+	wr32(0x10C, (vspec & ~0x00000300U) | (2U << 8)); /* CORE_HC_MCLK_SEL_DFLT (2 << 8) */
 	uint32_t acmd_hc2 = rd32(0x3C);
 	wr32(0x3C, acmd_hc2 & ~0x00070000U); /* HOST_CONTROL2.UHS_MODE_SEL = 0 (legacy/DS) */
 	uint32_t hctl = rd32(SDHCI_HOST_CONTROL);
