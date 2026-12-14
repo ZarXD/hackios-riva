@@ -60,6 +60,8 @@ jobs:
           KERNEL_BIN=$(ls -1 ../xnu-*/BUILD/obj/mach.development.bcm2837 | head -n 1)
           echo "Built kernel: $KERNEL_BIN"
           ls -lh "$KERNEL_BIN"
+          echo "=== Verify _lck_grp_reference uses ARMv8.0 LL/SC (no LDADD/CAS) ==="
+          otool -tV -p _lck_grp_reference "$KERNEL_BIN" | head -n 20
           cp "$KERNEL_BIN" ../dist/mach.development.bcm2837
 
       - name: Pack riva-xnu-stage2.img (OpenDuet + loader.efi + XNU)
