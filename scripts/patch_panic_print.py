@@ -17,11 +17,8 @@ def main() -> int:
         raise RuntimeError(f'ml_panic_trap_to_debugger call not found uniquely in {p} (count={text.count(needle)})')
     inject = (
         '\t{\n'
-        '\t\textern void loader_log_line(const char *line);\n'
-        '\t\tchar _pbuf[220];\n'
-        '\t\tsnprintf(_pbuf, sizeof(_pbuf), "!!! PANIC cpu=%d caller=0x%lx fmt=%s\\n",\n'
+        '\t\tprintf("!!! PANIC cpu=%d caller=0x%lx fmt=%s\\n",\n'
         '\t\t    cpu_number(), (unsigned long)panic_caller, panic_format_str ? panic_format_str : "(null)");\n'
-        '\t\tloader_log_line(_pbuf);\n'
         '\t}\n'
     )
     p.write_text(text.replace(needle, inject + needle, 1), encoding='utf-8')
