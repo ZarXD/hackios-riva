@@ -163,6 +163,8 @@ emmc_set_clock(uint16_t div_val)
 	wr32(SDHCI_CLOCK_CONTROL, clk | reg | 0x04U); /* SD_CLK_EN */
 }
 
+static uint32_t emmc_last_istat;
+
 static int
 emmc_send_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *resp0)
 {
@@ -173,6 +175,7 @@ emmc_send_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *resp0)
 		}
 		__asm__ volatile ("yield");
 	}
+	emmc_last_istat = 0;
 	wr32(SDHCI_INT_STATUS, 0xFFFFFFFFU);
 	wr32(SDHCI_INT_ENABLE, 0xFFFF0033U);
 	wr32(SDHCI_SIGNAL_ENABLE, 0x00000000U);
@@ -184,11 +187,13 @@ emmc_send_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *resp0)
 	while (mach_absolute_time() < dl) {
 		uint32_t istat = rd32(SDHCI_INT_STATUS);
 		if (istat & SDHCI_INT_ERROR) {
+			emmc_last_istat = istat;
 			wr32(SDHCI_INT_STATUS, istat);
 			emmc_reset_lines();
 			return EIO;
 		}
 		if (istat & SDHCI_INT_CMD_COMPLETE) {
+			emmc_last_istat = istat;
 			wr32(SDHCI_INT_STATUS, SDHCI_INT_CMD_COMPLETE);
 			if (resp0 != NULL) {
 				*resp0 = rd32(SDHCI_RESPONSE0);
@@ -197,6 +202,7 @@ emmc_send_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t *resp0)
 		}
 		__asm__ volatile ("yield");
 	}
+	emmc_last_istat = rd32(SDHCI_INT_STATUS);
 	emmc_reset_lines();
 	return ETIMEDOUT;
 }
@@ -252,18 +258,37 @@ emmc_card_init(void)
 	wr32(SDHCI_HOST_CONTROL, hctl & ~0x00000026U); /* clear 8-bit, 4-bit, HS */
 	emmc_set_gcc_rate(true);
 	emmc_set_clock(0); /* pass GCC 400 kHz through */
+	uint32_t rcgr_cmd = emmc_gcc_base ? *(volatile uint32_t *)(emmc_gcc_base + EMMC_GCC_CMD_RCGR_OFF) : 0;
+	uint32_t rcgr_cfg = emmc_gcc_base ? *(volatile uint32_t *)(emmc_gcc_base + EMMC_GCC_CFG_RCGR_OFF) : 0;
+	printf("emmc: 400kHz rcgr_cmd=0x%x rcgr_cfg=0x%x vspec=0x%x clk=0x%x\n",
+	    rcgr_cmd, rcgr_cfg, rd32(0x10C), rd32(SDHCI_CLOCK_CONTROL) & 0xFFFFU);
+
+	/* Wake eMMC if LK left it in SLEEP state: CMD5 AWAKE (RCA 2 & 1), then CMD0(0xF0F0F0F0) PRE_IDLE */
+	(void)emmc_send_cmd(5, 0x00020000U, 0x03 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &resp);
+	(void)emmc_send_cmd(5, 0x00010000U, 0x03 | SDHCI_CMD_CRC_CHK | SDHCI_CMD_IDX_CHK, &resp);
+	(void)emmc_send_cmd(0, 0xF0F0F0F0U, 0x00, NULL);
+	uint64_t wd = emmc_deadline_us(5000);
+	while (mach_absolute_time() < wd) {
+		__asm__ volatile ("yield");
+	}
 
 	/* CMD0: GO_IDLE_STATE (no response) */
 	if (emmc_send_cmd(0, 0, 0x00, NULL) != 0) {
-		printf("emmc: CMD0 failed\n");
+		printf("emmc: CMD0 failed istat=0x%x\n", emmc_last_istat);
 		return EIO;
+	}
+	wd = emmc_deadline_us(5000);
+	while (mach_absolute_time() < wd) {
+		__asm__ volatile ("yield");
 	}
 
 	/* CMD1: SEND_OP_COND (R3: 48-bit resp, no CRC/IDX check) until card ready (bit 31) */
 	uint64_t dl = emmc_deadline_us(1000000);
 	bool ready = false;
+	int cmd1_err = 0;
 	while (mach_absolute_time() < dl) {
-		if (emmc_send_cmd(1, 0x40FF8080U, SDHCI_CMD_RESP_48, &resp) == 0 && (resp & 0x80000000U)) {
+		cmd1_err = emmc_send_cmd(1, 0x40FF8080U, SDHCI_CMD_RESP_48, &resp);
+		if (cmd1_err == 0 && (resp & 0x80000000U)) {
 			ready = true;
 			break;
 		}
@@ -273,8 +298,8 @@ emmc_card_init(void)
 		}
 	}
 	if (!ready) {
-		printf("emmc: CMD1 timeout resp=0x%x istat=0x%x pstate=0x%x\n",
-		    resp, rd32(SDHCI_INT_STATUS), rd32(SDHCI_PRESENT_STATE));
+		printf("emmc: CMD1 timeout err=%d resp=0x%x last_istat=0x%x pstate=0x%x\n",
+		    cmd1_err, resp, emmc_last_istat, rd32(SDHCI_PRESENT_STATE));
 		return ETIMEDOUT;
 	}
 
